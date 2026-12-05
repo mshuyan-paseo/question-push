@@ -138,7 +138,7 @@ test('rolls back metadata and leaves both refs unchanged if Git rejects publishi
   chmodSync(hook, 0o755);
   const result = run('patch');
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /reference-transaction hook/i);
+  assert.match(result.stderr, /reference-transaction hook|ref updates aborted by hook/i);
   unchanged();
   assert.equal(read('package.json').version, '0.2.3');
   assert.equal(read('package-lock.json').packages[''].version, '0.2.3');

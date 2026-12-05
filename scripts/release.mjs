@@ -31,7 +31,7 @@ function requireObject(value, label) {
 function readJson(commit, name) {
   let value;
   try {
-    value = JSON.parse(git(['show', commit + ':' + name]).replace(/^\uFEFF/, ''));
+    value = JSON.parse(git(['cat-file', 'blob', commit + ':' + name]).replace(/^\uFEFF/, ''));
   } catch (error) {
     throw new Error('Cannot read ' + name + ': ' + error.message);
   }
