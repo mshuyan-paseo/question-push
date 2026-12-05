@@ -105,7 +105,7 @@ export default function contribute(server: PluginServerContext) {
       if (stopped) return;
       for (const { agent } of entries) {
         if (!isMainAgent({ parentAgentId: null, labels: agent.labels }) || agent.status !== 'running' || watched.has(agent.id) || endedAgents.has(agent.id) || !agent.workspaceId || (before.get(agent.id) || 0) !== (revisions.get(agent.id) || 0)) continue;
-        const descriptor: CurrentAgentIdentity = { id: agent.id, workspaceId: agent.workspaceId, parentAgentId: null, provider: agent.provider, cwd: agent.cwd, title: agent.title, labels: agent.labels };
+        const descriptor: CurrentAgentIdentity = { id: agent.id, workspaceId: agent.workspaceId, parentAgentId: null, provider: agent.provider, cwd: agent.cwd, title: agent.title, background: agent.background === true, metadata: { ...(agent.metadata ?? {}) }, labels: agent.labels };
         watch(descriptor, context);
         for (const request of agent.pendingPermissions) {
           tracker.pause(agent.id, request.id);
@@ -114,8 +114,8 @@ export default function contribute(server: PluginServerContext) {
       }
     }).catch(() => { initialized = false; });
   };
-  server.on('agent.turn_started', (event, context) => { const agent = currentIdentity(event.agent, context); if (!isMainAgent(agent)) return; changed(agent.id); endedAgents.delete(agent.id); bootstrap(context); watch(agent, context); });
-  server.on('agent.permission_requested', async (event, context) => {
+  server.addHook('agent.turn.before', async (event, context) => { const agent = currentIdentity(event.agent, context); if (!isMainAgent(agent)) return; changed(agent.id); endedAgents.delete(agent.id); bootstrap(context); watch(agent, context); });
+  server.addHook('agent.permission.before', async (event, context) => {
     const agent = currentIdentity(event.agent, context);
     if (!isMainAgent(agent)) return;
     changed(agent.id);
@@ -124,15 +124,15 @@ export default function contribute(server: PluginServerContext) {
     tracker.pause(agent.id, event.request.id);
     await notifier.notify({ agent, request: event.request });
   });
-  server.on('agent.permission_resolved', (event, context) => {
+  server.addHook('agent.permission.after', async (event, context) => {
     const agent = currentIdentity(event.agent, context);
     if (!isMainAgent(agent)) return;
     changed(agent.id);
     if (!tracker.has(agent.id) && !endedAgents.has(agent.id)) watch(agent, context);
     tracker.resume(agent.id, event.requestId, Date.now());
   });
-  server.on('agent.closed', (event, context) => { const agent = currentIdentity(event.agent, context); if (!isMainAgent(agent)) return; changed(agent.id); endedAgents.add(agent.id); stopWatching(agent.id); turnKeys.delete(agent.id); });
-  server.on('agent.turn_ended', async (event, context) => {
+  server.addHook('agent.close.after', async (event, context) => { const agent = currentIdentity(event.agent, context); if (!isMainAgent(agent)) return; changed(agent.id); endedAgents.add(agent.id); stopWatching(agent.id); turnKeys.delete(agent.id); });
+  server.addHook('agent.turn.after', async (event, context) => {
     const agent = currentIdentity(event.agent, context);
     if (!isMainAgent(agent)) return;
     changed(agent.id);
