@@ -1,27 +1,24 @@
 import type { PluginServerContext, PluginHookAgent, PluginHookContext } from '@getpaseo/plugin/server';
-import { readFile } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { activeTokens, createQuestionNotifier, deliverExpo, isMainAgent } from './server/push.ts';
+import { createNotifier, errorFingerprint, isMainAgent, type NotifyAgent } from './server/notify.ts';
 import { hasPendingDelegations } from './server/delegations.ts';
+import { collectAllAgentPages } from './server/agents.ts';
 import { ActivityTracker } from './server/activity.ts';
 import { currentTurnItems } from './server/operations.ts';
-import { latestReply, latestOutput } from './server/content.ts';
+import { latestReply, latestOutput, plainPreview, taskLabel } from './server/content.ts';
 import { notificationPreferences } from './shared/settings.ts';
 import { notificationAllowed } from './shared/preferences.ts';
 
-type CurrentAgentIdentity = PluginHookAgent & { labels?: Readonly<Record<string, unknown>> | null };
-
 export default function contribute(server: PluginServerContext) {
+  // Only the delegation check still reads daemon state (finish-subscriptions.json, fail-open).
+  // Push delivery goes through server.notifications; no push tokens or server id are read.
   const home = process.env.PASEO_HOME?.trim() || join(homedir(), '.paseo');
-  const serverId = readFileSync(join(home, 'server-id'), 'utf8').trim();
   const preferences = server.registerSettings(notificationPreferences);
-  const notifier = createQuestionNotifier({
-    serverId,
-    loadTokens: async () => activeTokens(JSON.parse(await readFile(join(home, 'push-tokens.json'), 'utf8')), Date.now()),
-    deliver: deliverExpo,
-    log: (message) => console.log(`[question-push] ${message}`),
+  const log = (message: string) => console.log(`[question-push] ${message}`);
+  const notifier = createNotifier({
+    send: (input) => server.notifications.send(input),
+    log,
     isEnabled: async (event) => {
       const state = await preferences.read();
       return state.status === 'ready' && notificationAllowed(state.values, event.request);
@@ -33,15 +30,14 @@ export default function contribute(server: PluginServerContext) {
   };
   const removePreferencesListener = preferences.subscribe(updateThreshold);
   void preferences.read().then(updateThreshold).catch(() => {});
-  const watched = new Map<string, { agent: CurrentAgentIdentity; context: PluginHookContext; unsubscribe: () => void; lastOutput: string; preview: string; historySignature: string; polling: boolean }>();
+  const watched = new Map<string, { agent: NotifyAgent; context: PluginHookContext; unsubscribe: () => void; lastOutput: string; preview: string; historySignature: string; polling: boolean }>();
   const turnKeys = new Map<string, string>();
   const endedAgents = new Set<string>();
   const revisions = new Map<string, number>();
   const changed = (id: string) => revisions.set(id, (revisions.get(id) || 0) + 1);
-  const log = (message: string) => console.log(`[question-push] ${message}`);
-  const resolveIdentity = async (agent: PluginHookAgent, context: PluginHookContext): Promise<CurrentAgentIdentity> => {
+  const resolveIdentity = async (agent: PluginHookAgent, context: PluginHookContext): Promise<NotifyAgent> => {
     const handle = context.paseo.agents.ref(agent.id);
-    const sync: CurrentAgentIdentity = { ...agent, labels: handle.current()?.labels ?? null };
+    const sync: NotifyAgent = { ...agent, labels: handle.current()?.labels ?? null };
     if (!isMainAgent(sync)) return sync;
     if (sync.labels === null && typeof handle.refresh === 'function') {
       try {
@@ -67,7 +63,9 @@ export default function contribute(server: PluginServerContext) {
     const revision = revisions.get(id);
     try {
       const handle = state.context.paseo.agents.ref(id);
-      const page = await handle.timeline.refetch({ direction: 'tail', limit: 100 });
+      // wholeTurns extends the tail page to the start of the newest turn, so long turns keep
+      // their user-message boundary and the preview always belongs to the current turn.
+      const page = await handle.timeline.refetch({ direction: 'tail', limit: 1, wholeTurns: true });
       if (stopped || watched.get(id) !== state) return;
       const items = currentTurnItems(page.entries.map(({ item }) => item));
       state.preview = latestOutput(items) || state.preview;
@@ -75,8 +73,8 @@ export default function contribute(server: PluginServerContext) {
       tracker.resume(id, '@observation', Date.now());
       const snapshot = handle.current();
       if (snapshot && revisions.get(id) === revision) {
+        // Pending permissions pause the stall watchdog; native notifications cover the requests.
         tracker.syncPending(id, snapshot.pendingPermissions.map(request => request.id), Date.now());
-        for (const request of snapshot.pendingPermissions) void notifier.notify({ agent: state.agent, request });
       }
       if (signature !== state.historySignature) {
         state.historySignature = signature;
@@ -87,9 +85,9 @@ export default function contribute(server: PluginServerContext) {
       tracker.pause(id, '@observation');
     } finally { state.polling = false; }
   };
-  const watch = (input: CurrentAgentIdentity, context: PluginHookContext) => {
+  const watch = (input: NotifyAgent, context: PluginHookContext) => {
     const cached = context.paseo.agents.ref(input.id).current();
-    const agent: CurrentAgentIdentity = {
+    const agent: NotifyAgent = {
       ...input,
       labels: input.labels ?? cached?.labels ?? null,
       background: input.background === true || cached?.background === true,
@@ -111,7 +109,7 @@ export default function contribute(server: PluginServerContext) {
     watched.set(agent.id, { agent, context, unsubscribe, lastOutput: '', preview: '', historySignature: '', polling: false });
     void unsubscribe.ready.then(() => reconcile(agent.id)).catch(() => {
       if (watched.get(agent.id)?.unsubscribe === unsubscribe) tracker.pause(agent.id, '@observation');
-      console.log(`[question-push] Output observation unavailable; agent=${agent.id}`);
+      log(`Output observation unavailable; agent=${agent.id}`);
     });
   };
   let initialized = false;
@@ -119,78 +117,84 @@ export default function contribute(server: PluginServerContext) {
     if (initialized) return;
     initialized = true;
     const before = new Map(revisions);
-    void context.paseo.agents.list().then(({ entries }) => {
+    void collectAllAgentPages((options) => context.paseo.agents.list(options)).then((entries) => {
       if (stopped) return;
       for (const { agent } of entries) {
         if (!isMainAgent({ parentAgentId: agent.labels?.['paseo.parent-agent-id'] ?? null, background: agent.background === true, labels: agent.labels }) || agent.status !== 'running' || watched.has(agent.id) || endedAgents.has(agent.id) || !agent.workspaceId || (before.get(agent.id) || 0) !== (revisions.get(agent.id) || 0)) continue;
-        const descriptor: CurrentAgentIdentity = { id: agent.id, workspaceId: agent.workspaceId, parentAgentId: null, provider: agent.provider, cwd: agent.cwd, title: agent.title, background: agent.background === true, metadata: { ...(agent.metadata ?? {}) }, labels: agent.labels };
+        const descriptor: NotifyAgent = { id: agent.id, workspaceId: agent.workspaceId, parentAgentId: null, title: agent.title, background: agent.background === true, labels: agent.labels };
         watch(descriptor, context);
-        for (const request of agent.pendingPermissions) {
-          tracker.pause(agent.id, request.id);
-          void notifier.notify({ agent: descriptor, request });
-        }
+        for (const request of agent.pendingPermissions) tracker.pause(agent.id, request.id);
       }
     }).catch(() => { initialized = false; });
   };
-  server.addHook('agent.turn.before', async (event, context) => { const agent = await resolveIdentity(event.agent, context); if (!isMainAgent(agent)) return; changed(agent.id); endedAgents.delete(agent.id); bootstrap(context); watch(agent, context); });
-  server.addHook('agent.permission.before', async (event, context) => {
-    const agent = await resolveIdentity(event.agent, context);
-    if (!isMainAgent(agent)) return;
-    changed(agent.id);
-    bootstrap(context);
-    if (!tracker.has(agent.id)) watch(agent, context);
-    tracker.pause(agent.id, event.request.id);
-    await notifier.notify({ agent, request: event.request });
-  });
-  server.addHook('agent.permission.after', async (event, context) => {
-    const agent = await resolveIdentity(event.agent, context);
-    if (!isMainAgent(agent)) return;
-    changed(agent.id);
-    if (!tracker.has(agent.id) && !endedAgents.has(agent.id)) watch(agent, context);
-    tracker.resume(agent.id, event.requestId, Date.now());
-  });
-  server.addHook('agent.close.after', async (event, context) => { const agent = await resolveIdentity(event.agent, context); if (!isMainAgent(agent)) return; changed(agent.id); endedAgents.add(agent.id); stopWatching(agent.id); turnKeys.delete(agent.id); });
-  server.addHook('agent.turn.after', async (event, context) => {
-    const agent = await resolveIdentity(event.agent, context);
-    if (!isMainAgent(agent)) return;
-    changed(agent.id);
-    endedAgents.add(agent.id);
-    bootstrap(context);
-    const turnKey = turnKeys.get(agent.id) || `${Date.now()}:${event.turnId}`;
-    const endingState = watched.get(agent.id);
-    if (event.outcome.kind === 'canceled') { stopWatching(agent.id); return; }
-    await reconcile(agent.id, true);
-    if (watched.get(agent.id) === endingState) stopWatching(agent.id);
-    let label = '';
-    let preview = event.outcome.kind === 'failed' ? event.outcome.error.message : '';
-    if (event.outcome.kind === 'completed') {
-      try {
-        const page = await context.paseo.agents.ref(agent.id).timeline.refetch({ direction: 'tail', limit: 100 });
-        const text = latestReply(page.entries.map(({ item }) => item));
-        preview = text;
-        label = /部署|deploy/i.test(text + event.agent.title) ? '部署任务'
-          : /发布|release/i.test(text + event.agent.title) ? '发布任务'
-          : /定时|schedule|cron/i.test(text + event.agent.title) ? '定时任务'
-          : /构建|build/i.test(text + event.agent.title) ? '构建任务'
-          : /测试|test/i.test(text + event.agent.title) ? '测试任务' : '';
-      } catch { /* A history-fetch problem must not prevent the completion alert. */ }
-      const delegations = await hasPendingDelegations({
-        paseoHome: home,
-        callerAgentId: agent.id,
-        listAgents: () => context.paseo.agents.list(),
-        log,
-      });
-      if (delegations.pending) {
-        log(`Skipped waiting-parent notification; reason=${delegations.source}; agent=${agent.id}; request=turn:${turnKey}`);
-        return;
+  const hookRemovers = [
+    server.addHook('agent.turn.before', async (event, context) => { const agent = await resolveIdentity(event.agent, context); if (!isMainAgent(agent)) return; changed(agent.id); endedAgents.delete(agent.id); bootstrap(context); watch(agent, context); }),
+    server.addHook('agent.permission.before', async (event, context) => {
+      const agent = await resolveIdentity(event.agent, context);
+      if (!isMainAgent(agent)) return;
+      changed(agent.id);
+      bootstrap(context);
+      if (!tracker.has(agent.id)) watch(agent, context);
+      // Native agentPermission notifications cover approvals and questions; only pause the watchdog.
+      tracker.pause(agent.id, event.request.id);
+    }),
+    server.addHook('agent.permission.after', async (event, context) => {
+      const agent = await resolveIdentity(event.agent, context);
+      if (!isMainAgent(agent)) return;
+      changed(agent.id);
+      if (!tracker.has(agent.id) && !endedAgents.has(agent.id)) watch(agent, context);
+      tracker.resume(agent.id, event.requestId, Date.now());
+    }),
+    server.addHook('agent.close.after', async (event, context) => { const agent = await resolveIdentity(event.agent, context); if (!isMainAgent(agent)) return; changed(agent.id); endedAgents.add(agent.id); stopWatching(agent.id); turnKeys.delete(agent.id); }),
+    server.addHook('agent.turn.after', async (event, context) => {
+      const agent = await resolveIdentity(event.agent, context);
+      if (!isMainAgent(agent)) return;
+      changed(agent.id);
+      endedAgents.add(agent.id);
+      bootstrap(context);
+      const turnKey = turnKeys.get(agent.id) || `${Date.now()}:${event.turnId}`;
+      const endingState = watched.get(agent.id);
+      if (event.outcome.kind === 'canceled') { stopWatching(agent.id); return; }
+      await reconcile(agent.id, true);
+      if (watched.get(agent.id) === endingState) stopWatching(agent.id);
+      let label = '';
+      let preview = '';
+      if (event.outcome.kind === 'failed') {
+        // The native agentError body is a fixed "Encountered an error."; carry the real error text.
+        preview = plainPreview(event.outcome.error.message, 300);
       }
-    }
-    if (stopped) return;
-    await notifier.notify({
-      agent,
-      request: { id: `turn:${turnKey}`, kind: event.outcome.kind === 'failed' ? 'error' : 'finished', label, preview },
-    });
-  });
+      if (event.outcome.kind === 'completed') {
+        try {
+          // Official turn-read pattern: the newest whole turn, kept only when it is this turn.
+          // A newer turn started before the read leaves no matching entries, so the completion
+          // alert falls back to its generic body instead of misattributing another turn's reply.
+          const page = await context.paseo.agents.ref(agent.id).timeline.refetch({ direction: 'tail', limit: 1, wholeTurns: true });
+          const entries = event.turnId ? page.entries.filter(entry => entry.turnId === event.turnId) : page.entries;
+          const text = latestReply(entries.map(({ item }) => item));
+          preview = text;
+          label = taskLabel(text + (event.agent.title ?? ''));
+        } catch { /* A history-fetch problem must not prevent the completion alert. */ }
+        const delegations = await hasPendingDelegations({
+          paseoHome: home,
+          callerAgentId: agent.id,
+          listAgents: (options) => context.paseo.agents.list(options),
+          log,
+        });
+        if (delegations.pending) {
+          log(`Skipped waiting-parent notification; reason=${delegations.source}; agent=${agent.id}; request=turn:${turnKey}`);
+          return;
+        }
+      }
+      if (stopped) return;
+      const requestId = event.outcome.kind === 'failed'
+        ? `turn:${turnKey}:e${errorFingerprint(event.outcome.error.message)}`
+        : `turn:${turnKey}`;
+      await notifier.notify({
+        agent,
+        request: { id: requestId, kind: event.outcome.kind === 'failed' ? 'error' : 'finished', label, preview },
+      });
+    }),
+  ];
   let checking = false;
   const timer = setInterval(async () => {
     if (checking || stopped) return;
@@ -206,7 +210,7 @@ export default function contribute(server: PluginServerContext) {
       const delegations = await hasPendingDelegations({
         paseoHome: home,
         callerAgentId: agent.id,
-        listAgents: () => state.context.paseo.agents.list(),
+        listAgents: (options) => state.context.paseo.agents.list(options),
         log,
       });
       if (delegations.pending) {
@@ -219,12 +223,13 @@ export default function contribute(server: PluginServerContext) {
     finally { checking = false; }
   }, 30000);
   timer.unref();
-  console.log('[question-push] Watching events with saved notification preferences and output-gap threshold');
+  log('Watching events with saved notification preferences and output-gap threshold');
   return () => {
     stopped = true;
     notifier.stop();
     removePreferencesListener();
     clearInterval(timer);
+    for (const remove of hookRemovers) remove();
     for (const id of watched.keys()) stopWatching(id);
     turnKeys.clear();
     endedAgents.clear();

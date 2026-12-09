@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { collectAllAgentPages, type AgentListFn } from './agents.ts';
 
 /** Minimal agent shape needed to spot a running local child; a subset of `paseo.agents.list()` entries. */
 export type DelegationAgentEntry = {
@@ -85,14 +86,14 @@ export function hasActiveLocalChildAgent(entries: readonly DelegationAgentEntry[
 export async function hasPendingDelegations(options: {
   paseoHome: string;
   callerAgentId: string;
-  listAgents?: () => Promise<{ entries: readonly DelegationAgentEntry[] }>;
+  listAgents?: AgentListFn<DelegationAgentEntry>;
   log?: (msg: string) => void;
 }): Promise<PendingDelegations> {
   const childIds = await readPendingDelegationIds(options.paseoHome, options.callerAgentId, options.log);
   if (childIds.length > 0) return { pending: true, source: 'finish-subscription', childIds };
   if (options.listAgents) {
     try {
-      const { entries } = await options.listAgents();
+      const entries = await collectAllAgentPages(options.listAgents);
       if (hasActiveLocalChildAgent(entries, options.callerAgentId)) {
         const localIds = [...new Set(entries
           .filter(({ agent }) => isActiveLocalChild(agent, options.callerAgentId) && typeof agent.id === 'string' && agent.id.trim() !== '')
