@@ -32,7 +32,7 @@ export function NotificationSettings({ theme }: PluginSurfaceProps) {
   const minutes = [...new Set([5, 10, 20, 30, 60, 120, values.stallMinutes])].sort((a, b) => a - b);
   return (
     <View style={{ gap: 24, paddingBottom: 24 }}>
-      <Text style={{ color: muted }}>设置只对主会话生效，不推送任何子 Agent；在桌面和手机间共享，保存后直接生效。</Text>
+      <Text style={{ color: muted }}>设置只对主会话生效，不推送任何子 Agent；主会话等待跨主机或本地子任务期间不提前发送结束或无进展提醒。在桌面和手机间共享，保存后直接生效。</Text>
       <SettingsCard>
         <SettingsSwitch testID="notification-enabled" label="推送通知" hint="暂停本插件的全部推送，保留下面的分类选择" value={values.enabled} onValueChange={value => toggle('enabled', value)} disabled={settings.saving} />
       </SettingsCard>

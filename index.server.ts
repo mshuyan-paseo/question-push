@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { activeTokens, createQuestionNotifier, deliverExpo, isMainAgent } from './server/push.ts';
+import { hasPendingDelegations } from './server/delegations.ts';
 import { ActivityTracker } from './server/activity.ts';
 import { currentTurnItems } from './server/operations.ts';
 import { latestReply, latestOutput } from './server/content.ts';
@@ -37,10 +38,22 @@ export default function contribute(server: PluginServerContext) {
   const endedAgents = new Set<string>();
   const revisions = new Map<string, number>();
   const changed = (id: string) => revisions.set(id, (revisions.get(id) || 0) + 1);
-  const currentIdentity = (agent: PluginHookAgent, context: PluginHookContext): CurrentAgentIdentity => ({
-    ...agent,
-    labels: context.paseo.agents.ref(agent.id).current()?.labels ?? null,
-  });
+  const log = (message: string) => console.log(`[question-push] ${message}`);
+  const resolveIdentity = async (agent: PluginHookAgent, context: PluginHookContext): Promise<CurrentAgentIdentity> => {
+    const handle = context.paseo.agents.ref(agent.id);
+    const sync: CurrentAgentIdentity = { ...agent, labels: handle.current()?.labels ?? null };
+    if (!isMainAgent(sync)) return sync;
+    if (sync.labels === null && typeof handle.refresh === 'function') {
+      try {
+        const refreshed = await handle.refresh();
+        const snapshot = refreshed?.agent ?? handle.current();
+        if (snapshot) return { ...sync, labels: snapshot.labels ?? null, background: sync.background || snapshot.background === true };
+      } catch {
+        // A failed refresh must not silence a real main session; keep the synchronous identity.
+      }
+    }
+    return sync;
+  };
   let stopped = false;
   const stopWatching = (id: string) => {
     watched.get(id)?.unsubscribe();
@@ -75,7 +88,12 @@ export default function contribute(server: PluginServerContext) {
     } finally { state.polling = false; }
   };
   const watch = (input: CurrentAgentIdentity, context: PluginHookContext) => {
-    const agent = currentIdentity(input, context);
+    const cached = context.paseo.agents.ref(input.id).current();
+    const agent: CurrentAgentIdentity = {
+      ...input,
+      labels: input.labels ?? cached?.labels ?? null,
+      background: input.background === true || cached?.background === true,
+    };
     if (!isMainAgent(agent)) return;
     stopWatching(agent.id);
     turnKeys.set(agent.id, `${Date.now()}:${tracker.start(agent.id, Date.now())}`);
@@ -104,7 +122,7 @@ export default function contribute(server: PluginServerContext) {
     void context.paseo.agents.list().then(({ entries }) => {
       if (stopped) return;
       for (const { agent } of entries) {
-        if (!isMainAgent({ parentAgentId: null, labels: agent.labels }) || agent.status !== 'running' || watched.has(agent.id) || endedAgents.has(agent.id) || !agent.workspaceId || (before.get(agent.id) || 0) !== (revisions.get(agent.id) || 0)) continue;
+        if (!isMainAgent({ parentAgentId: agent.labels?.['paseo.parent-agent-id'] ?? null, background: agent.background === true, labels: agent.labels }) || agent.status !== 'running' || watched.has(agent.id) || endedAgents.has(agent.id) || !agent.workspaceId || (before.get(agent.id) || 0) !== (revisions.get(agent.id) || 0)) continue;
         const descriptor: CurrentAgentIdentity = { id: agent.id, workspaceId: agent.workspaceId, parentAgentId: null, provider: agent.provider, cwd: agent.cwd, title: agent.title, background: agent.background === true, metadata: { ...(agent.metadata ?? {}) }, labels: agent.labels };
         watch(descriptor, context);
         for (const request of agent.pendingPermissions) {
@@ -114,9 +132,9 @@ export default function contribute(server: PluginServerContext) {
       }
     }).catch(() => { initialized = false; });
   };
-  server.addHook('agent.turn.before', async (event, context) => { const agent = currentIdentity(event.agent, context); if (!isMainAgent(agent)) return; changed(agent.id); endedAgents.delete(agent.id); bootstrap(context); watch(agent, context); });
+  server.addHook('agent.turn.before', async (event, context) => { const agent = await resolveIdentity(event.agent, context); if (!isMainAgent(agent)) return; changed(agent.id); endedAgents.delete(agent.id); bootstrap(context); watch(agent, context); });
   server.addHook('agent.permission.before', async (event, context) => {
-    const agent = currentIdentity(event.agent, context);
+    const agent = await resolveIdentity(event.agent, context);
     if (!isMainAgent(agent)) return;
     changed(agent.id);
     bootstrap(context);
@@ -125,15 +143,15 @@ export default function contribute(server: PluginServerContext) {
     await notifier.notify({ agent, request: event.request });
   });
   server.addHook('agent.permission.after', async (event, context) => {
-    const agent = currentIdentity(event.agent, context);
+    const agent = await resolveIdentity(event.agent, context);
     if (!isMainAgent(agent)) return;
     changed(agent.id);
     if (!tracker.has(agent.id) && !endedAgents.has(agent.id)) watch(agent, context);
     tracker.resume(agent.id, event.requestId, Date.now());
   });
-  server.addHook('agent.close.after', async (event, context) => { const agent = currentIdentity(event.agent, context); if (!isMainAgent(agent)) return; changed(agent.id); endedAgents.add(agent.id); stopWatching(agent.id); turnKeys.delete(agent.id); });
+  server.addHook('agent.close.after', async (event, context) => { const agent = await resolveIdentity(event.agent, context); if (!isMainAgent(agent)) return; changed(agent.id); endedAgents.add(agent.id); stopWatching(agent.id); turnKeys.delete(agent.id); });
   server.addHook('agent.turn.after', async (event, context) => {
-    const agent = currentIdentity(event.agent, context);
+    const agent = await resolveIdentity(event.agent, context);
     if (!isMainAgent(agent)) return;
     changed(agent.id);
     endedAgents.add(agent.id);
@@ -156,6 +174,16 @@ export default function contribute(server: PluginServerContext) {
           : /构建|build/i.test(text + event.agent.title) ? '构建任务'
           : /测试|test/i.test(text + event.agent.title) ? '测试任务' : '';
       } catch { /* A history-fetch problem must not prevent the completion alert. */ }
+      const delegations = await hasPendingDelegations({
+        paseoHome: home,
+        callerAgentId: agent.id,
+        listAgents: () => context.paseo.agents.list(),
+        log,
+      });
+      if (delegations.pending) {
+        log(`Skipped waiting-parent notification; reason=${delegations.source}; agent=${agent.id}; request=turn:${turnKey}`);
+        return;
+      }
     }
     if (stopped) return;
     await notifier.notify({
@@ -172,8 +200,20 @@ export default function contribute(server: PluginServerContext) {
     const prefs = await preferences.read();
     const enabled = prefs.status === 'ready' && prefs.values.enabled && prefs.values.stalled;
     for (const alert of tracker.check(Date.now(), enabled)) {
-      const agent = watched.get(alert.agentId)?.agent;
-      if (agent) void notifier.notify({ agent, request: { id: alert.key, kind: alert.kind, label: `${prefs.status === 'ready' ? prefs.values.stallMinutes : 20} 分钟`, preview: watched.get(alert.agentId)?.preview } });
+      const state = watched.get(alert.agentId);
+      const agent = state?.agent;
+      if (!state || !agent) continue;
+      const delegations = await hasPendingDelegations({
+        paseoHome: home,
+        callerAgentId: agent.id,
+        listAgents: () => state.context.paseo.agents.list(),
+        log,
+      });
+      if (delegations.pending) {
+        tracker.observe(alert.agentId, Date.now());
+        continue;
+      }
+      void notifier.notify({ agent, request: { id: alert.key, kind: alert.kind, label: `${prefs.status === 'ready' ? prefs.values.stallMinutes : 20} 分钟`, preview: state.preview } });
     }
     } catch { /* A settings/read error must not stop future observation ticks. */ }
     finally { checking = false; }

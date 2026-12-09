@@ -2,7 +2,7 @@ import { notificationBody, plainPreview, type NotificationRequest } from './cont
 import { isSupportedNotificationKind } from '../shared/preferences.ts';
 
 type QuestionEvent = {
-  agent: { id: string; workspaceId: string | null; title: string | null; parentAgentId?: string | null; labels?: Readonly<Record<string, unknown>> | null };
+  agent: { id: string; workspaceId: string | null; title: string | null; parentAgentId?: string | null; background?: boolean; labels?: Readonly<Record<string, unknown>> | null };
   request: NotificationRequest;
 };
 type PushMessage = {
@@ -10,11 +10,22 @@ type PushMessage = {
   data: { serverId: string; workspaceId: string; agentId: string; reason: 'permission' | 'finished' | 'error' };
 };
 
-export function isMainAgent(agent: Pick<QuestionEvent['agent'], 'parentAgentId' | 'labels'>): boolean {
+const CHILD_ROLE_LABEL_KEYS = ['dsh-orchestrator.role', 'cross-host-orchestrator.role', 'role'] as const;
+const CHILD_ROLE_VALUE = /^(worker|subagent|sub-agent|child)$/i;
+
+export function isMainAgent(agent: Pick<QuestionEvent['agent'], 'parentAgentId' | 'labels' | 'background'>): boolean {
+  if (agent.background === true) return false;
   const directParent = typeof agent.parentAgentId === 'string' ? agent.parentAgentId.trim() : '';
+  if (directParent) return false;
   const labelParent = agent.labels?.['paseo.parent-agent-id'];
-  const labeled = typeof labelParent === 'string' ? labelParent.trim() : '';
-  return !directParent && !labeled;
+  if (typeof labelParent === 'string' && labelParent.trim()) return false;
+  const labelServer = agent.labels?.['paseo.parent-server-id'];
+  if (typeof labelServer === 'string' && labelServer.trim()) return false;
+  for (const key of CHILD_ROLE_LABEL_KEYS) {
+    const role = agent.labels?.[key];
+    if (typeof role === 'string' && CHILD_ROLE_VALUE.test(role.trim())) return false;
+  }
+  return true;
 }
 
 const SUBAGENT_KEYS = new Set([
