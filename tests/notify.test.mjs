@@ -1,0 +1,236 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { createNotifier, errorFingerprint, isMainAgent, notificationKey } from '../server/notify.ts';
+import { DEFAULT_PREFERENCES, notificationAllowed } from '../shared/preferences.ts';
+import { migrateNotifications } from '../shared/settings.ts';
+
+const mainAgent = (overrides = {}) => ({
+  id: 'main-agent', workspaceId: 'workspace', title: 'Main', parentAgentId: null, ...overrides,
+});
+
+function notifierProbe(options = {}) {
+  const sent = [];
+  const logs = [];
+  let result = options.result ?? { status: 'sent', notificationId: 'n-1' };
+  const notifier = createNotifier({
+    send: async (input) => {
+      sent.push(input);
+      if (options.throwOnSend) throw new Error('daemon offline');
+      return typeof result === 'function' ? result(sent.length) : result;
+    },
+    log: (message) => logs.push(message),
+    isEnabled: options.isEnabled ?? (async () => true),
+  });
+  return { notifier, sent, logs, setResult: (value) => { result = value; } };
+}
+
+test('main agent finished event goes through the official notification channel', async () => {
+  const probe = notifierProbe();
+  await probe.notifier.notify({
+    agent: mainAgent(),
+    request: { id: 'turn:1000:1', kind: 'finished', preview: '部署完成，一切正常。' },
+  });
+
+  assert.equal(probe.sent.length, 1);
+  const input = probe.sent[0];
+  assert.equal(input.open.type, 'agent');
+  assert.equal(input.open.agentId, 'main-agent');
+  assert.equal(input.data.kind, 'finished');
+  assert.equal(input.key, notificationKey('finished', 'main-agent', 'turn:1000:1'));
+  assert.ok(input.title.includes('已结束'));
+  assert.ok(input.body.includes('部署完成'));
+  assert.ok(probe.logs.some((l) => l.includes('Delivered finished notification; agent=main-agent')));
+});
+
+test('removed question and approval kinds are never delivered', async () => {
+  for (const kind of ['question', 'tool', 'plan', 'mode', 'permission', 'operation-success', 'operation-failed', 'recovered']) {
+    const probe = notifierProbe();
+    await probe.notifier.notify({
+      agent: mainAgent(),
+      request: { id: `${kind}-1`, kind, preview: 'removed notification type' },
+    });
+    assert.equal(probe.sent.length, 0, kind);
+  }
+});
+
+test('child agent events are never delivered', async () => {
+  const probe = notifierProbe();
+  await probe.notifier.notify({
+    agent: mainAgent({ id: 'child-agent', parentAgentId: 'parent-agent' }),
+    request: { id: 'turn:1', kind: 'finished', preview: 'child finish' },
+  });
+  assert.equal(probe.sent.length, 0);
+  assert.ok(probe.logs.some((l) => l.includes('reason=delegated-agent')));
+});
+
+test('label-only delegated agents are never delivered', async () => {
+  const probe = notifierProbe();
+  await probe.notifier.notify({
+    agent: mainAgent({ id: 'label-child', labels: { 'paseo.parent-agent-id': 'parent-agent' } }),
+    request: { id: 'turn:1', kind: 'finished', preview: 'delegated finish' },
+  });
+  assert.equal(probe.sent.length, 0);
+});
+
+test('background agent notifications are never delivered', async () => {
+  const probe = notifierProbe();
+  await probe.notifier.notify({
+    agent: mainAgent({ id: 'background-helper', background: true }),
+    request: { id: 'turn:1', kind: 'finished', preview: 'helper finish' },
+  });
+  assert.equal(probe.sent.length, 0);
+});
+
+test('orchestrator worker label notifications are never delivered', async () => {
+  const probe = notifierProbe();
+  await probe.notifier.notify({
+    agent: mainAgent({ id: 'worker-agent', labels: { 'dsh-orchestrator.role': 'worker' } }),
+    request: { id: 'turn:1', kind: 'finished', preview: 'worker finish' },
+  });
+  assert.equal(probe.sent.length, 0);
+});
+
+test('the same event is delivered only once', async () => {
+  const probe = notifierProbe();
+  const event = { agent: mainAgent(), request: { id: 'turn:1000:1', kind: 'finished', preview: 'done' } };
+  await probe.notifier.notify(event);
+  await probe.notifier.notify(event);
+  assert.equal(probe.sent.length, 1);
+});
+
+test('distinct events keep distinct keys and both deliver', async () => {
+  const probe = notifierProbe();
+  await probe.notifier.notify({ agent: mainAgent(), request: { id: 'turn:1000:1', kind: 'finished', preview: 'first' } });
+  await probe.notifier.notify({ agent: mainAgent(), request: { id: 'turn:1000:2', kind: 'finished', preview: 'second' } });
+  assert.equal(probe.sent.length, 2);
+  assert.notEqual(probe.sent[0].key, probe.sent[1].key);
+});
+
+test('deduplicated result is logged without retry and the event stays handled', async () => {
+  const probe = notifierProbe({ result: { status: 'deduplicated' } });
+  const event = { agent: mainAgent(), request: { id: 'turn:1000:1', kind: 'finished', preview: 'done' } };
+  await probe.notifier.notify(event);
+  await probe.notifier.notify(event);
+  assert.equal(probe.sent.length, 1);
+  assert.ok(probe.logs.some((l) => l.includes('Notification deduplicated')));
+});
+
+test('rate_limited result is logged without retry bombardment', async () => {
+  const probe = notifierProbe({ result: { status: 'rate_limited' } });
+  const event = { agent: mainAgent(), request: { id: 'turn:1000:1', kind: 'finished', preview: 'done' } };
+  await probe.notifier.notify(event);
+  await probe.notifier.notify(event);
+  assert.equal(probe.sent.length, 1);
+  assert.ok(probe.logs.some((l) => l.includes('Notification rate_limited')));
+});
+
+test('a failed send is logged and never retried', async () => {
+  const probe = notifierProbe({ throwOnSend: true });
+  const event = { agent: mainAgent(), request: { id: 'turn:1000:1', kind: 'error', preview: 'boom' } };
+  await probe.notifier.notify(event);
+  await probe.notifier.notify(event);
+  assert.equal(probe.sent.length, 1);
+  assert.ok(probe.logs.some((l) => l.includes('Delivery failed; agent=main-agent')));
+});
+
+test('disabled preferences suppress delivery', async () => {
+  const probe = notifierProbe({ isEnabled: async () => false });
+  await probe.notifier.notify({ agent: mainAgent(), request: { id: 'turn:1', kind: 'finished', preview: 'done' } });
+  assert.equal(probe.sent.length, 0);
+});
+
+test('stopped notifier delivers nothing', async () => {
+  const probe = notifierProbe();
+  probe.notifier.stop();
+  await probe.notifier.notify({ agent: mainAgent(), request: { id: 'turn:1', kind: 'finished', preview: 'done' } });
+  assert.equal(probe.sent.length, 0);
+});
+
+test('notification keys stay within the 128-character host limit', () => {
+  const short = notificationKey('finished', 'main-agent', 'turn:1000:1');
+  assert.ok(short.length <= 128);
+  assert.ok(short.includes('finished'));
+  assert.ok(short.includes('main-agent'));
+  assert.ok(short.includes('turn:1000:1'));
+
+  const longId = 'a'.repeat(300);
+  const longKey = notificationKey('error', longId, `turn:1000:1:e${'f'.repeat(12)}`);
+  assert.ok(longKey.length <= 128);
+  assert.equal(longKey, notificationKey('error', longId, `turn:1000:1:e${'f'.repeat(12)}`));
+  assert.notEqual(longKey, notificationKey('error', longId, 'turn:1000:2'));
+  assert.notEqual(longKey, notificationKey('finished', longId, `turn:1000:1:e${'f'.repeat(12)}`));
+});
+
+test('error fingerprints are stable and distinguish different failures', () => {
+  assert.equal(errorFingerprint('provider crashed'), errorFingerprint('provider crashed'));
+  assert.notEqual(errorFingerprint('provider crashed'), errorFingerprint('network timeout'));
+  assert.equal(errorFingerprint('provider crashed').length, 12);
+});
+
+test('isMainAgent rejects background helper agents', () => {
+  assert.equal(isMainAgent({ parentAgentId: null, labels: {}, background: true }), false);
+  assert.equal(isMainAgent({ parentAgentId: null, labels: {}, background: false }), true);
+  assert.equal(isMainAgent({ parentAgentId: null, labels: {} }), true);
+  assert.equal(isMainAgent({ parentAgentId: '  ', labels: { 'paseo.parent-agent-id': '  ' } }), true);
+});
+
+test('isMainAgent rejects cross-host parent-server labels', () => {
+  assert.equal(isMainAgent({ parentAgentId: null, labels: { 'paseo.parent-server-id': 'srv_remote' } }), false);
+  assert.equal(isMainAgent({ parentAgentId: null, labels: { 'paseo.parent-server-id': '   ' } }), true);
+  assert.equal(isMainAgent({ parentAgentId: null, labels: { 'paseo.parent-agent-id': 'main-1', 'paseo.parent-server-id': 'srv_remote' } }), false);
+});
+
+test('isMainAgent rejects orchestrator worker role labels', () => {
+  for (const key of ['dsh-orchestrator.role', 'cross-host-orchestrator.role', 'role']) {
+    for (const role of ['worker', 'subagent', 'sub-agent', 'child', 'Worker', ' CHILD ']) {
+      assert.equal(isMainAgent({ parentAgentId: null, labels: { [key]: role } }), false, `${key}=${role}`);
+    }
+  }
+  assert.equal(isMainAgent({ parentAgentId: null, labels: { role: 'orchestrator' } }), true);
+  assert.equal(isMainAgent({ parentAgentId: null, labels: { 'dsh-orchestrator.role': 'planner' } }), true);
+  assert.equal(isMainAgent({ parentAgentId: null, labels: { role: 42 } }), true);
+});
+
+test('stale settings cannot re-enable removed notification categories', () => {
+  const staleValues = {
+    ...DEFAULT_PREFERENCES,
+    questions: true,
+    approvals: true,
+    tests: true,
+    builds: true,
+    deployments: true,
+    releases: true,
+    recovered: true,
+  };
+  for (const kind of ['question', 'tool', 'plan', 'mode', 'permission', 'operation-success', 'operation-failed', 'recovered']) {
+    assert.equal(notificationAllowed(staleValues, { kind }), false, kind);
+  }
+  assert.equal(notificationAllowed(staleValues, { kind: 'finished' }), true);
+  assert.equal(notificationAllowed(staleValues, { kind: 'error' }), true);
+  assert.equal(notificationAllowed(staleValues, { kind: 'stalled' }), true);
+});
+
+test('settings migration drops question/approval toggles and unsupported stored fields', () => {
+  const migrated = migrateNotifications({
+    enabled: true,
+    questions: false,
+    approvals: true,
+    completed: true,
+    failed: false,
+    tests: true,
+    builds: true,
+    deployments: true,
+    releases: true,
+    stalled: true,
+    recovered: true,
+    stallMinutes: 30,
+  });
+  assert.deepEqual(migrated, {
+    enabled: true,
+    completed: true,
+    failed: false,
+    stalled: true,
+    stallMinutes: 30,
+  });
+});

@@ -16,36 +16,38 @@ const HOOKS = [
   'agent.turn.after',
 ];
 
-const readySettings = () => ({ status: 'ready', values: { ...DEFAULT_PREFERENCES } });
+const MINUTE = 60000;
+const readySettings = () => ({ status: 'ready', revision: 'r1', values: { ...DEFAULT_PREFERENCES } });
+const emptyPage = { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
 
 function harness(options = {}) {
   const home = mkdtempSync(join(tmpdir(), 'question-push-hooks-'));
-  // Without options.tokens there is no push-tokens.json and notifications stay disabled: nothing can reach Expo.
-  writeFileSync(join(home, 'server-id'), 'test-server\n');
-  if (options.tokens) {
-    writeFileSync(join(home, 'push-tokens.json'), JSON.stringify({
-      subscriptions: [{ token: 'ExponentPushToken[test]', expiresAt: new Date(Date.now() + 3600_000).toISOString() }],
-    }));
-  }
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
 
+  // Controllable clock so stall thresholds can be crossed without waiting.
+  let now = 1_700_000_000_000;
+  const originalDateNow = Date.now;
+  Date.now = () => now;
+
+  // Capture the observation timer instead of letting it run on wall time.
+  const originalSetInterval = globalThis.setInterval;
+  const originalClearInterval = globalThis.clearInterval;
+  let timerCallback = null;
+  let timerCleared = false;
+  const timerHandle = { unref() {} };
+  globalThis.setInterval = (callback) => { timerCallback = callback; return timerHandle; };
+  globalThis.clearInterval = (handle) => { if (handle === timerHandle) timerCleared = true; };
+
   const hooks = new Map();
+  const removedHooks = [];
   const subscriptions = [];
+  const refetchCalls = [];
   const logs = [];
   const originalLog = console.log;
   console.log = (...args) => { logs.push(args.map(String).join(' ')); };
-  const fetchCalls = [];
-  const originalFetch = globalThis.fetch;
-  if (options.tokens) {
-    // Stub Expo so delivery tests never touch the network; record every batch instead.
-    globalThis.fetch = async (url, init) => {
-      const batch = JSON.parse(init.body);
-      fetchCalls.push({ url: String(url), batch });
-      return { ok: true, status: 200, json: async () => ({ data: batch.map(() => ({ status: 'ok' })) }) };
-    };
-  }
-  const settingsState = options.settings ?? { status: 'unavailable' };
+  const sendCalls = [];
+  const settingsState = options.settings ?? { status: 'invalid', revision: 'r0', error: 'settings unavailable' };
   const server = {
     registerSettings: () => ({
       read: async () => settingsState,
@@ -54,17 +56,24 @@ function harness(options = {}) {
     addHook(name, handler) {
       assert.ok(!hooks.has(name), `hook ${name} registered twice`);
       hooks.set(name, handler);
-      return () => hooks.delete(name);
+      return () => { hooks.delete(name); removedHooks.push(name); };
     },
     on(name) {
       throw new Error(`deprecated server.on(${name}) must not be used`);
+    },
+    notifications: {
+      send: async (input) => {
+        sendCalls.push(input);
+        if (options.sendThrows) throw new Error('notification channel offline');
+        return options.sendResult ?? { status: 'sent', notificationId: `n-${sendCalls.length}` };
+      },
     },
   };
   const refs = options.refs ?? {};
   const context = {
     paseo: {
       agents: {
-        list: options.listAgents ?? (async () => ({ entries: [] })),
+        list: options.listAgents ?? (async () => emptyPage),
         ref: (id) => {
           const behavior = refs[id] ?? {};
           const handle = {
@@ -77,7 +86,10 @@ function harness(options = {}) {
                 unsubscribe.ready = Promise.resolve();
                 return unsubscribe;
               },
-              refetch: async () => ({ entries: [] }),
+              refetch: async (opts) => {
+                refetchCalls.push({ id, opts });
+                return behavior.refetch ? behavior.refetch(opts) : { entries: [] };
+              },
             },
           };
           // Some hosts/tests provide refresh(), others do not; both paths must work.
@@ -88,22 +100,35 @@ function harness(options = {}) {
     },
   };
   const dispose = contribute(server);
+  let disposed = false;
+  const disposeOnce = () => { if (!disposed) { disposed = true; dispose(); } };
   return {
     hooks,
+    removedHooks,
     subscriptions,
+    refetchCalls,
     context,
     home,
     logs,
-    fetchCalls,
+    sendCalls,
+    advance(ms) { now += ms; },
+    async tick() {
+      assert.ok(timerCallback, 'observation timer must exist');
+      await timerCallback();
+    },
+    timerCleared: () => timerCleared,
+    dispose: disposeOnce,
     async fire(name, payload) {
       const result = hooks.get(name)(payload, context);
       assert.ok(result instanceof Promise, `${name} handler must return a Promise`);
       await result;
     },
     cleanup() {
-      dispose();
+      disposeOnce();
       console.log = originalLog;
-      globalThis.fetch = originalFetch;
+      Date.now = originalDateNow;
+      globalThis.setInterval = originalSetInterval;
+      globalThis.clearInterval = originalClearInterval;
       if (previousHome === undefined) delete process.env.PASEO_HOME;
       else process.env.PASEO_HOME = previousHome;
       rmSync(home, { recursive: true, force: true });
@@ -120,6 +145,14 @@ const agent = (id, parentAgentId = null) => ({
   title: 'Task',
   background: false,
   metadata: {},
+});
+
+const listEntry = (id, overrides = {}) => ({
+  agent: {
+    id, status: 'running', workspaceId: 'workspace-1', provider: 'claude', cwd: '/tmp/project',
+    title: 'Task', background: false, metadata: {}, labels: {}, archivedAt: null, pendingPermissions: [],
+    ...overrides,
+  },
 });
 
 test('registers every lifecycle listener through addHook only', () => {
@@ -143,6 +176,7 @@ test('watches a main agent for the turn and stops when the turn ends', async () 
       outcome: { kind: 'canceled', reason: 'user' },
     });
     assert.equal(h.subscriptions.filter((s) => s.active).length, 0);
+    assert.equal(h.sendCalls.length, 0);
   } finally {
     h.cleanup();
   }
@@ -159,6 +193,8 @@ test('ignores child agents and stops watching closed agents', async () => {
       request: { id: 'perm-1', kind: 'tool', name: 'Bash' },
     });
     assert.equal(h.subscriptions.filter((s) => s.id === 'main-2' && s.active).length, 1);
+    // Native agentPermission notifications cover approvals; the plugin must not push them.
+    assert.equal(h.sendCalls.length, 0);
 
     await h.fire('agent.permission.after', {
       agent: agent('main-2'),
@@ -173,7 +209,7 @@ test('ignores child agents and stops watching closed agents', async () => {
 });
 
 test('completed turn is suppressed while a finish-subscription delegation is pending, then delivers once removed', async () => {
-  const h = harness({ tokens: true, settings: readySettings() });
+  const h = harness({ settings: readySettings() });
   try {
     writeFileSync(join(h.home, 'finish-subscriptions.json'), JSON.stringify([
       { callerAgentId: 'main-1', childAgentId: 'child-remote' },
@@ -181,22 +217,23 @@ test('completed turn is suppressed while a finish-subscription delegation is pen
     ]));
     await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
     await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
-    assert.equal(h.fetchCalls.length, 0);
+    assert.equal(h.sendCalls.length, 0);
     assert.ok(h.logs.some((l) => l.includes('Skipped waiting-parent notification; reason=finish-subscription; agent=main-1; request=turn:')));
 
     rmSync(join(h.home, 'finish-subscriptions.json'));
     await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't2' });
     await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't2', outcome: { kind: 'completed' } });
-    assert.equal(h.fetchCalls.length, 1);
-    assert.equal(h.fetchCalls[0].batch[0].data.reason, 'finished');
+    assert.equal(h.sendCalls.length, 1);
+    assert.equal(h.sendCalls[0].open.agentId, 'main-1');
+    assert.equal(h.sendCalls[0].data.kind, 'finished');
     assert.ok(h.logs.some((l) => l.includes('Delivered finished notification; agent=main-1')));
   } finally {
     h.cleanup();
   }
 });
 
-test('failed turn still delivers while finish-subscription delegations are pending', async () => {
-  const h = harness({ tokens: true, settings: readySettings() });
+test('failed turn still delivers while finish-subscription delegations are pending, with the real error text', async () => {
+  const h = harness({ settings: readySettings() });
   try {
     writeFileSync(join(h.home, 'finish-subscriptions.json'), JSON.stringify([
       { callerAgentId: 'main-1', childAgentId: 'child-remote' },
@@ -207,9 +244,29 @@ test('failed turn still delivers while finish-subscription delegations are pendi
       turnId: 't1',
       outcome: { kind: 'failed', error: { message: 'provider crashed' } },
     });
-    assert.equal(h.fetchCalls.length, 1);
-    assert.equal(h.fetchCalls[0].batch[0].data.reason, 'error');
+    assert.equal(h.sendCalls.length, 1);
+    assert.equal(h.sendCalls[0].data.kind, 'error');
+    assert.ok(h.sendCalls[0].body.includes('provider crashed'));
+    assert.ok(h.sendCalls[0].key.includes(':error:'));
     assert.ok(!h.logs.some((l) => l.includes('Skipped waiting-parent notification')));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('long error bodies are truncated but keep the real error text', async () => {
+  const h = harness({ settings: readySettings() });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', {
+      agent: agent('main-1'),
+      turnId: 't1',
+      outcome: { kind: 'failed', error: { message: `provider crashed: ${'错误细节'.repeat(300)}` } },
+    });
+    assert.equal(h.sendCalls.length, 1);
+    const body = h.sendCalls[0].body;
+    assert.ok(body.length <= 360);
+    assert.ok(body.includes('provider crashed'));
   } finally {
     h.cleanup();
   }
@@ -219,11 +276,14 @@ test('completed turn is suppressed while a local child agent is running, but not
   let entries = [
     { agent: { id: 'child-local', archivedAt: null, status: 'running', labels: { 'paseo.parent-agent-id': 'main-1' } } },
   ];
-  const h = harness({ tokens: true, settings: readySettings(), listAgents: async () => ({ entries }) });
+  const h = harness({
+    settings: readySettings(),
+    listAgents: async () => ({ entries, pageInfo: { hasMore: false, nextCursor: null } }),
+  });
   try {
     await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
     await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
-    assert.equal(h.fetchCalls.length, 0);
+    assert.equal(h.sendCalls.length, 0);
     assert.ok(h.logs.some((l) => l.includes('Skipped waiting-parent notification; reason=local-child; agent=main-1')));
 
     entries = [
@@ -232,23 +292,46 @@ test('completed turn is suppressed while a local child agent is running, but not
     ];
     await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't2' });
     await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't2', outcome: { kind: 'completed' } });
-    assert.equal(h.fetchCalls.length, 1);
+    assert.equal(h.sendCalls.length, 1);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a running local child on the second list page still suppresses the parent completion', async () => {
+  const h = harness({
+    settings: readySettings(),
+    listAgents: async (options) => options?.page?.cursor
+      ? {
+        entries: [{ agent: { id: 'child-page2', archivedAt: null, status: 'running', labels: { 'paseo.parent-agent-id': 'main-1' } } }],
+        pageInfo: { hasMore: false, nextCursor: null },
+      }
+      : {
+        entries: [{ agent: { id: 'unrelated', archivedAt: null, status: 'idle', labels: {} } }],
+        pageInfo: { hasMore: true, nextCursor: 'page-2' },
+      },
+  });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 0);
+    assert.ok(h.logs.some((l) => l.includes('reason=local-child')));
   } finally {
     h.cleanup();
   }
 });
 
 test('missing or corrupt finish-subscriptions.json fails open and still delivers', async () => {
-  const h = harness({ tokens: true, settings: readySettings() });
+  const h = harness({ settings: readySettings() });
   try {
     await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
     await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
-    assert.equal(h.fetchCalls.length, 1);
+    assert.equal(h.sendCalls.length, 1);
 
     writeFileSync(join(h.home, 'finish-subscriptions.json'), '{ this is not valid JSON');
     await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't2' });
     await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't2', outcome: { kind: 'completed' } });
-    assert.equal(h.fetchCalls.length, 2);
+    assert.equal(h.sendCalls.length, 2);
     assert.ok(h.logs.some((l) => l.includes('finish-subscriptions parse failed')));
   } finally {
     h.cleanup();
@@ -257,7 +340,6 @@ test('missing or corrupt finish-subscriptions.json fails open and still delivers
 
 test('cache-miss child agent is identified through refresh() and never watched or notified', async () => {
   const h = harness({
-    tokens: true,
     settings: readySettings(),
     refs: {
       'child-1': {
@@ -270,7 +352,7 @@ test('cache-miss child agent is identified through refresh() and never watched o
     await h.fire('agent.turn.before', { agent: agent('child-1'), turnId: 't1' });
     assert.equal(h.subscriptions.length, 0);
     await h.fire('agent.turn.after', { agent: agent('child-1'), turnId: 't1', outcome: { kind: 'completed' } });
-    assert.equal(h.fetchCalls.length, 0);
+    assert.equal(h.sendCalls.length, 0);
     assert.ok(!h.logs.some((l) => l.includes('Delivered')));
   } finally {
     h.cleanup();
@@ -278,12 +360,12 @@ test('cache-miss child agent is identified through refresh() and never watched o
 });
 
 test('cache-miss main agent without refresh() support stays observable and delivers', async () => {
-  const h = harness({ tokens: true, settings: readySettings(), refs: { 'main-1': { current: () => null } } });
+  const h = harness({ settings: readySettings(), refs: { 'main-1': { current: () => null } } });
   try {
     await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
     assert.equal(h.subscriptions.filter((s) => s.id === 'main-1' && s.active).length, 1);
     await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
-    assert.equal(h.fetchCalls.length, 1);
+    assert.equal(h.sendCalls.length, 1);
   } finally {
     h.cleanup();
   }
@@ -291,7 +373,6 @@ test('cache-miss main agent without refresh() support stays observable and deliv
 
 test('cache-miss main agent whose refresh() rejects fails open and delivers', async () => {
   const h = harness({
-    tokens: true,
     settings: readySettings(),
     refs: { 'main-1': { current: () => null, refresh: async () => { throw new Error('daemon offline'); } } },
   });
@@ -299,14 +380,14 @@ test('cache-miss main agent whose refresh() rejects fails open and delivers', as
     await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
     assert.equal(h.subscriptions.filter((s) => s.id === 'main-1' && s.active).length, 1);
     await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
-    assert.equal(h.fetchCalls.length, 1);
+    assert.equal(h.sendCalls.length, 1);
   } finally {
     h.cleanup();
   }
 });
 
-test('permission requests still deliver while delegations are pending', async () => {
-  const h = harness({ tokens: true, settings: readySettings() });
+test('permission requests pause the watchdog but never push through the plugin', async () => {
+  const h = harness({ settings: readySettings() });
   try {
     writeFileSync(join(h.home, 'finish-subscriptions.json'), JSON.stringify([
       { callerAgentId: 'main-1', childAgentId: 'child-remote' },
@@ -315,9 +396,189 @@ test('permission requests still deliver while delegations are pending', async ()
       agent: agent('main-1'),
       request: { id: 'perm-1', kind: 'tool', name: 'Bash' },
     });
-    assert.equal(h.fetchCalls.length, 1);
-    assert.equal(h.fetchCalls[0].batch[0].data.reason, 'permission');
+    assert.equal(h.sendCalls.length, 0);
     assert.ok(!h.logs.some((l) => l.includes('Skipped waiting-parent notification')));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('turn completion reads the newest whole turn and keeps only the matching turnId', async () => {
+  const h = harness({
+    settings: readySettings(),
+    refs: {
+      'main-1': {
+        refetch: async () => ({
+          entries: [
+            { item: { type: 'user_message', text: '问题' }, turnId: 't1' },
+            { item: { type: 'assistant_message', text: '本轮回复内容' }, turnId: 't1' },
+          ],
+        }),
+      },
+    },
+  });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.ok(h.refetchCalls.some((c) => c.opts.direction === 'tail' && c.opts.limit === 1 && c.opts.wholeTurns === true));
+    assert.equal(h.sendCalls.length, 1);
+    assert.ok(h.sendCalls[0].body.includes('本轮回复内容'));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a newer turn started before the read never supplies its reply to the old completion', async () => {
+  const h = harness({
+    settings: readySettings(),
+    refs: {
+      'main-1': {
+        refetch: async () => ({
+          entries: [
+            { item: { type: 'user_message', text: '新问题' }, turnId: 't2' },
+            { item: { type: 'assistant_message', text: '别的轮次的回复' }, turnId: 't2' },
+          ],
+        }),
+      },
+    },
+  });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 1);
+    assert.ok(!h.sendCalls[0].body.includes('别的轮次的回复'));
+    assert.ok(h.sendCalls[0].body.includes('本轮回答已结束'));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a null turnId falls back to the newest whole turn preview', async () => {
+  const h = harness({
+    settings: readySettings(),
+    refs: {
+      'main-1': {
+        refetch: async () => ({
+          entries: [{ item: { type: 'assistant_message', text: '无轮次标识的回复' } }],
+        }),
+      },
+    },
+  });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: null });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: null, outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 1);
+    assert.ok(h.sendCalls[0].body.includes('无轮次标识的回复'));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('rate_limited channel result is logged once without retry', async () => {
+  const h = harness({ settings: readySettings(), sendResult: { status: 'rate_limited' } });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 1);
+    assert.ok(h.logs.some((l) => l.includes('Notification rate_limited')));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('bootstrap walks every list page and watches running main agents on later pages', async () => {
+  const h = harness({
+    settings: readySettings(),
+    listAgents: async (options) => options?.page?.cursor
+      ? { entries: [listEntry('main-2')], pageInfo: { hasMore: false, nextCursor: null } }
+      : { entries: [listEntry('idle-1', { status: 'idle' })], pageInfo: { hasMore: true, nextCursor: 'page-2' } },
+  });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    // bootstrap is async; let its list pages settle.
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.subscriptions.filter((s) => s.id === 'main-2' && s.active).length, 1);
+    assert.equal(h.subscriptions.filter((s) => s.id === 'idle-1').length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('stall alert fires after the threshold, does not repeat, pauses for permissions and resets after an answer', async () => {
+  let pending = [];
+  const h = harness({
+    settings: readySettings(),
+    refs: { 'main-1': { current: () => ({ labels: {}, pendingPermissions: pending }) } },
+  });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    h.advance(21 * MINUTE);
+    await h.tick();
+    assert.equal(h.sendCalls.length, 1);
+    assert.equal(h.sendCalls[0].data.kind, 'stalled');
+    assert.ok(h.sendCalls[0].body.includes('20 分钟没有新输出'));
+    assert.equal(h.sendCalls[0].open.agentId, 'main-1');
+
+    // Still stalled: no repeat alert.
+    h.advance(21 * MINUTE);
+    await h.tick();
+    assert.equal(h.sendCalls.length, 1);
+
+    // Waiting for a human is not a stall.
+    pending = [{ id: 'perm-1' }];
+    await h.fire('agent.permission.before', { agent: agent('main-1'), request: { id: 'perm-1', kind: 'tool', name: 'Bash' } });
+    h.advance(21 * MINUTE);
+    await h.tick();
+    assert.equal(h.sendCalls.length, 1);
+
+    // The answer resets the watchdog; the next stall is a new incident with a new key.
+    pending = [];
+    await h.fire('agent.permission.after', { agent: agent('main-1'), requestId: 'perm-1', resolution: { behavior: 'allow' } });
+    h.advance(21 * MINUTE);
+    await h.tick();
+    assert.equal(h.sendCalls.length, 2);
+    assert.equal(h.sendCalls[1].data.kind, 'stalled');
+    assert.notEqual(h.sendCalls[1].key, h.sendCalls[0].key);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('stall alerts stay suppressed while delegations are pending', async () => {
+  const h = harness({ settings: readySettings() });
+  try {
+    writeFileSync(join(h.home, 'finish-subscriptions.json'), JSON.stringify([
+      { callerAgentId: 'main-1', childAgentId: 'child-remote' },
+    ]));
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    h.advance(21 * MINUTE);
+    await h.tick();
+    h.advance(21 * MINUTE);
+    await h.tick();
+    assert.equal(h.sendCalls.length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('cleanup releases hooks, subscriptions and the timer; nothing delivers after stop', async () => {
+  const h = harness({ settings: readySettings() });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    assert.equal(h.subscriptions.filter((s) => s.active).length, 1);
+    const turnAfter = h.hooks.get('agent.turn.after');
+
+    h.dispose();
+    assert.equal(h.hooks.size, 0);
+    assert.deepEqual([...h.removedHooks].sort(), [...HOOKS].sort());
+    assert.equal(h.subscriptions.filter((s) => s.active).length, 0);
+    assert.equal(h.timerCleared(), true);
+
+    // A late hook invocation or observation tick after stop must not deliver anything.
+    await turnAfter({ agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } }, h.context);
+    await h.tick();
+    assert.equal(h.sendCalls.length, 0);
   } finally {
     h.cleanup();
   }
@@ -400,9 +661,12 @@ test('hasPendingDelegations falls back to local children and fails open when lis
     const local = await hasPendingDelegations({
       paseoHome: home,
       callerAgentId: 'main-1',
-      listAgents: async () => ({ entries: [
-        { agent: { id: 'child-local', archivedAt: null, status: 'running', labels: { 'paseo.parent-agent-id': 'main-1' } } },
-      ] }),
+      listAgents: async () => ({
+        entries: [
+          { agent: { id: 'child-local', archivedAt: null, status: 'running', labels: { 'paseo.parent-agent-id': 'main-1' } } },
+        ],
+        pageInfo: { hasMore: false, nextCursor: null },
+      }),
       log: (m) => messages.push(m),
     });
     assert.deepEqual(local, { pending: true, source: 'local-child', childIds: ['child-local'] });
@@ -418,6 +682,25 @@ test('hasPendingDelegations falls back to local children and fails open when lis
 
     const none = await hasPendingDelegations({ paseoHome: home, callerAgentId: 'main-1' });
     assert.deepEqual(none, { pending: false, source: 'none', childIds: [] });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('hasPendingDelegations finds a running child on a later list page', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'question-push-delegations-'));
+  try {
+    const result = await hasPendingDelegations({
+      paseoHome: home,
+      callerAgentId: 'main-1',
+      listAgents: async (options) => options?.page?.cursor
+        ? {
+          entries: [{ agent: { id: 'child-page2', archivedAt: null, status: 'running', labels: { 'paseo.parent-agent-id': 'main-1' } } }],
+          pageInfo: { hasMore: false, nextCursor: null },
+        }
+        : { entries: [], pageInfo: { hasMore: true, nextCursor: 'page-2' } },
+    });
+    assert.deepEqual(result, { pending: true, source: 'local-child', childIds: ['child-page2'] });
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
