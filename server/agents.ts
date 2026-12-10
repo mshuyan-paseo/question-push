@@ -3,7 +3,13 @@ export type AgentListPage<T> = {
   entries: readonly T[];
   pageInfo: { hasMore: boolean; nextCursor: string | null };
 };
-export type AgentListFn<T> = (options?: { page?: { limit: number; cursor?: string } }) => Promise<AgentListPage<T>>;
+/** Options of `paseo.agents.list()` (fetch_agents_request) that this plugin uses. */
+export type AgentListOptions = {
+  page?: { limit: number; cursor?: string };
+  /** The daemon hides archived and background agents unless the request explicitly includes them. */
+  filter?: { includeArchived?: boolean; includeBackground?: boolean };
+};
+export type AgentListFn<T> = (options?: AgentListOptions) => Promise<AgentListPage<T>>;
 
 /** The daemon serves one page per call (200 entries by default); request the same page size explicitly. */
 const PAGE_LIMIT = 200;

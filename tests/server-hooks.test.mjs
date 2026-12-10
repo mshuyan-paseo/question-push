@@ -22,6 +22,19 @@ const MINUTE = 60000;
 const readySettings = () => ({ status: 'ready', revision: 'r1', values: { ...DEFAULT_PREFERENCES } });
 const emptyPage = { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
 
+// Mirrors the daemon's real discovery contract (fetch_agents_request): archived and background
+// agents are hidden unless the request explicitly asks for them via filter.includeArchived /
+// filter.includeBackground (or top-level includeBackground). A stub that always returns them
+// would let tests pass on a branch production can never reach.
+const daemonLikeList = (entriesOrGetter) => async (options) => {
+  const all = typeof entriesOrGetter === 'function' ? entriesOrGetter() : entriesOrGetter;
+  const includeArchived = options?.filter?.includeArchived === true;
+  const includeBackground = options?.filter?.includeBackground === true || options?.includeBackground === true;
+  const entries = all.filter(({ agent }) =>
+    (includeArchived || !agent.archivedAt) && (includeBackground || agent.background !== true));
+  return { entries, pageInfo: { hasMore: false, nextCursor: null } };
+};
+
 function harness(options = {}) {
   // A test that needs a plugin instance to see an earlier instance's files passes that directory as `home`.
   const home = options.home ?? mkdtempSync(join(tmpdir(), 'question-push-hooks-'));
@@ -232,7 +245,7 @@ test('completed turn is suppressed while a subscribed child is still running, th
       { callerAgentId: 'main-1', childAgentId: 'child-local' },
       { callerAgentId: 'other-main', childAgentId: 'child-x' },
     ]));
-    h.context.paseo.agents.list = async () => ({ entries: [running], pageInfo: { hasMore: false, nextCursor: null } });
+    h.context.paseo.agents.list = daemonLikeList([running]);
     await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
     await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
     assert.equal(h.sendCalls.length, 0);
@@ -256,10 +269,9 @@ test('a leftover record whose local child has already ended no longer suppresses
     writeFileSync(join(h.home, 'finish-subscriptions.json'), JSON.stringify([
       { callerAgentId: 'main-1', childAgentId: 'child-idle' },
     ]));
-    h.context.paseo.agents.list = async () => ({
-      entries: [{ agent: { id: 'child-idle', archivedAt: null, status: 'idle', labels: { 'paseo.parent-agent-id': 'main-1' } } }],
-      pageInfo: { hasMore: false, nextCursor: null },
-    });
+    h.context.paseo.agents.list = daemonLikeList([
+      { agent: { id: 'child-idle', archivedAt: null, status: 'idle', labels: { 'paseo.parent-agent-id': 'main-1' } } },
+    ]);
     await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
     await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
     assert.equal(h.sendCalls.length, 1);
@@ -376,7 +388,7 @@ test('completed turn is suppressed while a local child agent is running, but not
   ];
   const h = harness({
     settings: readySettings(),
-    listAgents: async () => ({ entries, pageInfo: { hasMore: false, nextCursor: null } }),
+    listAgents: daemonLikeList(() => entries),
   });
   try {
     await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
@@ -771,7 +783,7 @@ test('a record counts as waiting only while its local child is listed as running
   const messages = [];
   const log = (m) => messages.push(m);
   const record = { callerAgentId: 'main-1', childAgentId: 'child-local' };
-  const listed = (overrides) => async () => ({ entries: [{ agent: { id: 'child-local', archivedAt: null, status: 'running', ...overrides } }], pageInfo: { hasMore: false, nextCursor: null } });
+  const listed = (overrides) => daemonLikeList([{ agent: { id: 'child-local', archivedAt: null, status: 'running', ...overrides } }]);
   try {
     writeFileSync(join(home, 'finish-subscriptions.json'), JSON.stringify([record]));
     for (const status of ['running', 'initializing']) {
@@ -860,12 +872,9 @@ test('a child created without a record is still caught by the local list, and a 
     const local = await hasPendingDelegations({
       paseoHome: home,
       callerAgentId: 'main-1',
-      listAgents: async () => ({
-        entries: [
-          { agent: { id: 'child-local', archivedAt: null, status: 'running', labels: { 'paseo.parent-agent-id': 'main-1' } } },
-        ],
-        pageInfo: { hasMore: false, nextCursor: null },
-      }),
+      listAgents: daemonLikeList([
+        { agent: { id: 'child-local', archivedAt: null, status: 'running', labels: { 'paseo.parent-agent-id': 'main-1' } } },
+      ]),
       log,
     });
     assert.deepEqual(local, { pending: true, source: 'local-child', childIds: ['child-local'] });
@@ -900,6 +909,129 @@ test('hasPendingDelegations finds a running child on a later list page', async (
         : { entries: [], pageInfo: { hasMore: true, nextCursor: 'page-2' } },
     });
     assert.deepEqual(result, { pending: true, source: 'local-child', childIds: ['child-page2'] });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('an archived local child is judged ended and no longer suppresses the parent', async () => {
+  const h = harness({
+    settings: readySettings(),
+    // The daemon hides archived agents from the default list; only an explicit includeArchived
+    // request brings this child back, and then its archivedAt marks it ended.
+    listAgents: daemonLikeList([
+      { agent: { id: 'child-archived', archivedAt: '2026-12-09T00:00:00.000Z', status: 'idle', labels: { 'paseo.parent-agent-id': 'main-1' } } },
+    ]),
+  });
+  try {
+    writeFileSync(join(h.home, 'finish-subscriptions.json'), JSON.stringify([
+      { callerAgentId: 'main-1', childAgentId: 'child-archived' },
+    ]));
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 1);
+    assert.equal(h.sendCalls[0].data.kind, 'finished');
+    assert.ok(h.logs.some((l) => l.includes('Stale finish-subscription ignored; child=child-ar; state=ended')));
+    assert.ok(!h.logs.some((l) => l.includes('Skipped waiting-parent notification')));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a running background child with a record keeps suppressing the parent even past the grace period', async () => {
+  const h = harness({
+    settings: readySettings(),
+    // Background agents are hidden from the default list; the delegation check must ask for them
+    // explicitly and then judge this child active, not "unknown within the grace period".
+    listAgents: daemonLikeList([
+      { agent: { id: 'child-bg', archivedAt: null, background: true, status: 'running', labels: { 'paseo.parent-agent-id': 'main-1' } } },
+    ]),
+  });
+  try {
+    writeFileSync(join(h.home, 'finish-subscriptions.json'), JSON.stringify([
+      { callerAgentId: 'main-1', childAgentId: 'child-bg' },
+    ]));
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 0);
+    assert.ok(h.logs.some((l) => l.includes('Skipped waiting-parent notification; reason=finish-subscription; agent=main-1')));
+
+    // An active child suppresses indefinitely; only unverifiable records expire with the grace period.
+    h.advance(UNKNOWN_CHILD_GRACE_MS + MINUTE);
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't2' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't2', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 0);
+    assert.ok(!h.logs.some((l) => l.includes('state=overdue')));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a running background child without a record still suppresses the parent completion', async () => {
+  const h = harness({
+    settings: readySettings(),
+    listAgents: daemonLikeList([
+      { agent: { id: 'child-bg', archivedAt: null, background: true, status: 'running', labels: { 'paseo.parent-agent-id': 'main-1' } } },
+    ]),
+  });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 0);
+    assert.ok(h.logs.some((l) => l.includes('Skipped waiting-parent notification; reason=local-child; agent=main-1')));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('the delegation check asks for archived and background agents on every list page', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'question-push-delegations-'));
+  const requests = [];
+  try {
+    writeFileSync(join(home, 'finish-subscriptions.json'), JSON.stringify([
+      { callerAgentId: 'main-1', childAgentId: 'child-local' },
+    ]));
+    await hasPendingDelegations({
+      paseoHome: home,
+      callerAgentId: 'main-1',
+      listAgents: async (options) => {
+        requests.push(options);
+        return options?.page?.cursor
+          ? { entries: [], pageInfo: { hasMore: false, nextCursor: null } }
+          : { entries: [], pageInfo: { hasMore: true, nextCursor: 'page-2' } };
+      },
+    });
+    assert.equal(requests.length, 2);
+    for (const options of requests) {
+      assert.equal(options.filter?.includeArchived, true);
+      assert.equal(options.filter?.includeBackground, true);
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('concurrent first-seen saves for different callers keep every key and log no save errors', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'question-push-first-seen-'));
+  const messages = [];
+  const file = join(home, 'plugin-data', 'question-push', 'delegation-first-seen.json');
+  const firstSeen = new DelegationFirstSeen(file, (m) => messages.push(m));
+  try {
+    // Turn-end hooks and the observation tick can first see records of different parents at the
+    // same moment; every save must land a complete snapshot instead of racing on one temp file.
+    const callers = Array.from({ length: 12 }, (_, i) => `main-${i}`);
+    await Promise.all(callers.map((caller, i) => firstSeen.sync(
+      JSON.stringify([caller]).slice(0, -1),
+      [JSON.stringify([caller, '', `child-${i}`])],
+      1_700_000_000_000 + i,
+    )));
+    const stored = JSON.parse(readFileSync(file, 'utf8'));
+    assert.equal(Object.keys(stored.seen).length, callers.length);
+    for (let i = 0; i < callers.length; i += 1) {
+      const key = JSON.stringify([`main-${i}`, '', `child-${i}`]);
+      assert.equal(stored.seen[key], 1_700_000_000_000 + i);
+    }
+    assert.deepEqual(messages, []);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

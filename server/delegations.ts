@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { collectAllAgentPages, type AgentListFn } from './agents.ts';
@@ -110,6 +111,7 @@ export function hasActiveLocalChildAgent(entries: readonly DelegationAgentEntry[
 export class DelegationFirstSeen {
   private seen = new Map<string, number>();
   private loaded?: Promise<void>;
+  private saving: Promise<void> = Promise.resolve();
   private readonly file: string;
   private readonly log?: (msg: string) => void;
   constructor(file: string, log?: (msg: string) => void) {
@@ -150,10 +152,19 @@ export class DelegationFirstSeen {
     return new Map(keys.map((key) => [key, this.seen.get(key) ?? now]));
   }
 
-  private async save(): Promise<void> {
+  private save(): Promise<void> {
+    // Saves are queued so the last snapshot written always contains every key recorded so far;
+    // concurrent checks (turn-end hook and observation tick) must not interleave partial writes.
+    this.saving = this.saving.then(() => this.writeSnapshot());
+    return this.saving;
+  }
+
+  private async writeSnapshot(): Promise<void> {
     try {
       await mkdir(dirname(this.file), { recursive: true });
-      const temporary = `${this.file}.${process.pid}.tmp`;
+      // A random temp name keeps concurrent writers from sharing one temporary file, so a rename
+      // can never fail with ENOENT because another save already moved it (same pattern as plan-checklist).
+      const temporary = `${this.file}.${randomUUID()}.tmp`;
       await writeFile(temporary, JSON.stringify({ version: 1, seen: Object.fromEntries(this.seen) }), 'utf8');
       await rename(temporary, this.file);
     } catch (error) {
@@ -174,8 +185,9 @@ async function childState(
   log: ((msg: string) => void) | undefined,
 ): Promise<ChildState> {
   if (!record.serverId) {
-    // Without a list nothing can be said about a local child; a child missing from a complete list is not
-    // assumed gone either, since the list may be filtered or capped.
+    // Without a list nothing can be said about a local child. The list explicitly includes archived
+    // and background agents, but a child missing from it is still not assumed gone: it may have been
+    // deleted, or sit beyond the page cap.
     if (!entries) return 'unknown';
     const agent = entries.find(({ agent }) => agent.id === record.childAgentId)?.agent;
     return agent ? stateOf(agent) : 'unknown';
@@ -192,8 +204,9 @@ async function childState(
 /**
  * Detects whether a main session is still waiting for delegated children.
  * Every finish-subscription record is checked against the child's real state: a local child through
- * `agents.list()`, a child on another host through `remoteChild`. A record whose child has ended, is
- * archived or is no longer known is a leftover and is ignored with a log line. A child that cannot be
+ * `agents.list()` with archived and background agents explicitly included, a child on another host
+ * through `remoteChild`. A record whose child has ended, is archived or is no longer known is a
+ * leftover and is ignored with a log line. A child that cannot be
  * checked (the list failed, the other host is offline) still counts as waiting, but only for
  * `UNKNOWN_CHILD_GRACE_MS` after the plugin first saw its record. Children created without a record
  * are still caught by the local list, which fails open.
@@ -212,8 +225,17 @@ export async function hasPendingDelegations(options: {
   const records = await readDelegationRecords(options.paseoHome, options.callerAgentId, log);
   let entries: readonly DelegationAgentEntry[] | undefined;
   if (options.listAgents) {
+    const listAgents = options.listAgents;
+    // The daemon's default discovery hides archived and background agents; a child in either state
+    // would otherwise look "unknown" and silence its parent for the whole grace period. Ask for both
+    // explicitly on every page (fetch_agents_request filter), so ended/archived children are judged
+    // ended and running background children are judged active.
+    const listAllStates: AgentListFn<DelegationAgentEntry> = (pageOptions) => listAgents({
+      ...pageOptions,
+      filter: { ...pageOptions?.filter, includeArchived: true, includeBackground: true },
+    });
     try {
-      entries = await collectAllAgentPages(options.listAgents);
+      entries = await collectAllAgentPages(listAllStates);
     } catch (error) {
       log?.(`agents.list failed during delegation check; code=${errorCode(error)}`);
     }
