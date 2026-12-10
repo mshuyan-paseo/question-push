@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
 import contribute from '../index.server.ts';
 import { DEFAULT_PREFERENCES } from '../shared/preferences.ts';
-import { hasActiveLocalChildAgent, hasPendingDelegations, readPendingDelegationIds } from '../server/delegations.ts';
+import {
+  DelegationFirstSeen, UNKNOWN_CHILD_GRACE_MS, hasActiveLocalChildAgent, hasPendingDelegations, readDelegationRecords,
+} from '../server/delegations.ts';
 
 const HOOKS = [
   'agent.turn.before',
@@ -21,7 +23,8 @@ const readySettings = () => ({ status: 'ready', revision: 'r1', values: { ...DEF
 const emptyPage = { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
 
 function harness(options = {}) {
-  const home = mkdtempSync(join(tmpdir(), 'question-push-hooks-'));
+  // A test that needs a plugin instance to see an earlier instance's files passes that directory as `home`.
+  const home = options.home ?? mkdtempSync(join(tmpdir(), 'question-push-hooks-'));
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
 
@@ -70,8 +73,19 @@ function harness(options = {}) {
     },
   };
   const refs = options.refs ?? {};
+  // A host other than the daemon answers `hosts.client(serverId)` when the test provides one.
+  const hostClients = [];
+  const hosts = options.hosts === undefined ? undefined : {
+    client: async (serverId) => {
+      const client = { serverId, disposed: false, agents: { ref: (id) => ({ refresh: (requestId) => options.hosts(serverId, id, requestId) }) } };
+      client.dispose = async () => { client.disposed = true; };
+      hostClients.push(client);
+      return client;
+    },
+  };
   const context = {
     paseo: {
+      hosts,
       agents: {
         list: options.listAgents ?? (async () => emptyPage),
         ref: (id) => {
@@ -107,6 +121,7 @@ function harness(options = {}) {
     removedHooks,
     subscriptions,
     refetchCalls,
+    hostClients,
     context,
     home,
     logs,
@@ -131,7 +146,7 @@ function harness(options = {}) {
       globalThis.clearInterval = originalClearInterval;
       if (previousHome === undefined) delete process.env.PASEO_HOME;
       else process.env.PASEO_HOME = previousHome;
-      rmSync(home, { recursive: true, force: true });
+      if (!options.home) rmSync(home, { recursive: true, force: true });
     },
   };
 }
@@ -208,17 +223,20 @@ test('ignores child agents and stops watching closed agents', async () => {
   }
 });
 
-test('completed turn is suppressed while a finish-subscription delegation is pending, then delivers once removed', async () => {
+test('completed turn is suppressed while a subscribed child is still running, then delivers once the record is removed', async () => {
   const h = harness({ settings: readySettings() });
   try {
+    // The daemon lists the child as running, so the parent is really waiting on it.
+    const running = { agent: { id: 'child-local', archivedAt: null, status: 'running', labels: {} } };
     writeFileSync(join(h.home, 'finish-subscriptions.json'), JSON.stringify([
-      { callerAgentId: 'main-1', childAgentId: 'child-remote' },
+      { callerAgentId: 'main-1', childAgentId: 'child-local' },
       { callerAgentId: 'other-main', childAgentId: 'child-x' },
     ]));
+    h.context.paseo.agents.list = async () => ({ entries: [running], pageInfo: { hasMore: false, nextCursor: null } });
     await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
     await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
     assert.equal(h.sendCalls.length, 0);
-    assert.ok(h.logs.some((l) => l.includes('Skipped waiting-parent notification; reason=finish-subscription; agent=main-1; request=turn:')));
+    assert.ok(h.logs.some((l) => l.includes('Skipped waiting-parent notification; reason=finish-subscription; agent=main-1; request=turn:') && l.includes('children=child-lo')));
 
     rmSync(join(h.home, 'finish-subscriptions.json'));
     await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't2' });
@@ -227,6 +245,86 @@ test('completed turn is suppressed while a finish-subscription delegation is pen
     assert.equal(h.sendCalls[0].open.agentId, 'main-1');
     assert.equal(h.sendCalls[0].data.kind, 'finished');
     assert.ok(h.logs.some((l) => l.includes('Delivered finished notification; agent=main-1')));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a leftover record whose local child has already ended no longer suppresses the parent', async () => {
+  const h = harness({ settings: readySettings() });
+  try {
+    writeFileSync(join(h.home, 'finish-subscriptions.json'), JSON.stringify([
+      { callerAgentId: 'main-1', childAgentId: 'child-idle' },
+    ]));
+    h.context.paseo.agents.list = async () => ({
+      entries: [{ agent: { id: 'child-idle', archivedAt: null, status: 'idle', labels: { 'paseo.parent-agent-id': 'main-1' } } }],
+      pageInfo: { hasMore: false, nextCursor: null },
+    });
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 1);
+    assert.equal(h.sendCalls[0].data.kind, 'finished');
+    assert.ok(h.logs.some((l) => l.includes('Stale finish-subscription ignored; child=child-id; state=ended')));
+    assert.ok(!h.logs.some((l) => l.includes('Skipped waiting-parent notification')));
+    // The record is not rewritten: it belongs to the daemon.
+    assert.deepEqual(JSON.parse(readFileSync(join(h.home, 'finish-subscriptions.json'), 'utf8')), [
+      { callerAgentId: 'main-1', childAgentId: 'child-idle' },
+    ]);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a cross-host child is asked about on its own host and suppresses only while it is still running', async () => {
+  let remote = { agent: { id: 'child-remote', archivedAt: null, status: 'running', labels: {} } };
+  const h = harness({ settings: readySettings(), hosts: async () => remote });
+  try {
+    writeFileSync(join(h.home, 'finish-subscriptions.json'), JSON.stringify([
+      { callerAgentId: 'main-1', childAgentId: 'child-remote', serverId: 'srv_cage' },
+    ]));
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 0);
+    assert.equal(h.hostClients.length, 1);
+    assert.equal(h.hostClients[0].disposed, true);
+
+    remote = { agent: { id: 'child-remote', archivedAt: null, status: 'idle', labels: {} } };
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't2' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't2', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 1);
+    assert.equal(h.sendCalls[0].data.kind, 'finished');
+    assert.ok(h.logs.some((l) => l.includes('Stale finish-subscription ignored; child=child-re; state=ended')));
+    assert.ok(h.hostClients.every((client) => client.disposed));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a record whose child cannot be checked stops suppressing the parent after the grace period', async () => {
+  const h = harness({ settings: readySettings(), hosts: async () => { throw Object.assign(new Error('host offline'), { code: 'host_offline' }); } });
+  try {
+    writeFileSync(join(h.home, 'finish-subscriptions.json'), JSON.stringify([
+      { callerAgentId: 'main-1', childAgentId: 'child-remote', serverId: 'srv_cage' },
+    ]));
+    // The other host is offline, so the child's state is unknown: the parent keeps waiting for now.
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 0);
+    assert.ok(h.logs.some((l) => l.includes('remote child lookup failed; child=child-re; code=host_offline')));
+
+    // The plugin remembers when it first saw the record, even across a new plugin instance.
+    h.dispose();
+    const again = harness({ settings: readySettings(), home: h.home });
+    try {
+      again.advance(UNKNOWN_CHILD_GRACE_MS + MINUTE);
+      await again.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't2' });
+      await again.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't2', outcome: { kind: 'completed' } });
+      assert.equal(again.sendCalls.length, 1);
+      assert.equal(again.sendCalls[0].data.kind, 'finished');
+      assert.ok(again.logs.some((l) => l.includes('Stale finish-subscription ignored; child=child-re; state=overdue')));
+    } finally {
+      again.cleanup();
+    }
   } finally {
     h.cleanup();
   }
@@ -545,11 +643,12 @@ test('stall alert fires after the threshold, does not repeat, pauses for permiss
   }
 });
 
-test('stall alerts stay suppressed while delegations are pending', async () => {
+test('stall alerts stay suppressed while a delegation is pending, but not once its record is over the grace period', async () => {
   const h = harness({ settings: readySettings() });
   try {
+    // No list entry and no reachable host: the child's state is unknown, so the parent keeps waiting for now.
     writeFileSync(join(h.home, 'finish-subscriptions.json'), JSON.stringify([
-      { callerAgentId: 'main-1', childAgentId: 'child-remote' },
+      { callerAgentId: 'main-1', childAgentId: 'child-remote', serverId: 'srv_cage' },
     ]));
     await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
     h.advance(21 * MINUTE);
@@ -557,6 +656,13 @@ test('stall alerts stay suppressed while delegations are pending', async () => {
     h.advance(21 * MINUTE);
     await h.tick();
     assert.equal(h.sendCalls.length, 0);
+    assert.ok(h.logs.some((l) => l.includes('Skipped waiting-parent stall alert; reason=finish-subscription; agent=main-1; children=child-re')));
+
+    h.advance(UNKNOWN_CHILD_GRACE_MS);
+    await h.tick();
+    assert.equal(h.sendCalls.length, 1);
+    assert.equal(h.sendCalls[0].data.kind, 'stalled');
+    assert.ok(h.logs.some((l) => l.includes('Stale finish-subscription ignored; child=child-re; state=overdue')));
   } finally {
     h.cleanup();
   }
@@ -584,14 +690,14 @@ test('cleanup releases hooks, subscriptions and the timer; nothing delivers afte
   }
 });
 
-test('readPendingDelegationIds filters by caller, deduplicates, and skips invalid records', async () => {
+test('readDelegationRecords filters by caller, deduplicates, keeps the host and skips invalid records', async () => {
   const home = mkdtempSync(join(tmpdir(), 'question-push-delegations-'));
   try {
-    assert.deepEqual(await readPendingDelegationIds(home, 'main-1'), []);
+    assert.deepEqual(await readDelegationRecords(home, 'main-1'), []);
     writeFileSync(join(home, 'finish-subscriptions.json'), JSON.stringify([
       { callerAgentId: 'main-1', childAgentId: 'c1' },
       { callerAgentId: 'main-1', childAgentId: 'c1' },
-      { callerAgentId: 'main-1', childAgentId: 'c2' },
+      { callerAgentId: 'main-1', childAgentId: 'c2', serverId: 'srv_cage' },
       { callerAgentId: 'main-2', childAgentId: 'c3' },
       { callerAgentId: 'main-1', childAgentId: '   ' },
       { callerAgentId: '   ', childAgentId: 'c4' },
@@ -600,25 +706,48 @@ test('readPendingDelegationIds filters by caller, deduplicates, and skips invali
       null,
       'not-an-object',
     ]));
-    assert.deepEqual(await readPendingDelegationIds(home, 'main-1'), ['c1', 'c2']);
-    assert.deepEqual(await readPendingDelegationIds(home, 'main-2'), ['c3']);
-    assert.deepEqual(await readPendingDelegationIds(home, 'main-3'), []);
+    assert.deepEqual(await readDelegationRecords(home, 'main-1'), [
+      { callerAgentId: 'main-1', childAgentId: 'c1' },
+      { callerAgentId: 'main-1', childAgentId: 'c1' },
+      { callerAgentId: 'main-1', childAgentId: 'c2', serverId: 'srv_cage' },
+    ]);
+    assert.deepEqual(await readDelegationRecords(home, 'main-2'), [{ callerAgentId: 'main-2', childAgentId: 'c3' }]);
+    assert.deepEqual(await readDelegationRecords(home, 'main-3'), []);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
 });
 
-test('readPendingDelegationIds fails open on corrupt or non-array files and logs without content', async () => {
+test('record reading fails open on corrupt or non-array files and warns without content when no record is readable', async () => {
   const home = mkdtempSync(join(tmpdir(), 'question-push-delegations-'));
   const messages = [];
+  const log = (m) => messages.push(m);
   try {
     writeFileSync(join(home, 'finish-subscriptions.json'), '{ corrupt');
-    assert.deepEqual(await readPendingDelegationIds(home, 'main-1', (m) => messages.push(m)), []);
+    assert.deepEqual(await readDelegationRecords(home, 'main-1', log), []);
     assert.equal(messages.length, 1);
     assert.ok(!messages[0].includes('corrupt'));
     writeFileSync(join(home, 'finish-subscriptions.json'), JSON.stringify({ callerAgentId: 'main-1' }));
-    assert.deepEqual(await readPendingDelegationIds(home, 'main-1', (m) => messages.push(m)), []);
+    assert.deepEqual(await readDelegationRecords(home, 'main-1', log), []);
     assert.equal(messages.length, 2);
+
+    // A renamed field would otherwise make every parent look free of delegations without a trace.
+    writeFileSync(join(home, 'finish-subscriptions.json'), JSON.stringify([
+      { parent: 'main-1', delegate: 'child-secret-name' },
+      { parent: 'main-2', delegate: 'child-other' },
+    ]));
+    assert.deepEqual(await readDelegationRecords(home, 'main-1', log), []);
+    assert.equal(messages.length, 3);
+    assert.ok(messages[2].includes('2 records but none names callerAgentId and childAgentId'));
+    assert.ok(!messages[2].includes('child-secret-name'));
+
+    // Records another caller can still be read are a valid layout, so nothing is warned.
+    writeFileSync(join(home, 'finish-subscriptions.json'), JSON.stringify([
+      { callerAgentId: 'main-2', childAgentId: 'c3' },
+      { parent: 'main-1', delegate: 'child-secret-name' },
+    ]));
+    assert.deepEqual(await readDelegationRecords(home, 'main-1', log), []);
+    assert.equal(messages.length, 3);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -637,26 +766,96 @@ test('hasActiveLocalChildAgent matches only non-archived running or initializing
   assert.equal(hasActiveLocalChildAgent([], 'main-1'), false);
 });
 
-test('hasPendingDelegations prefers finish-subscriptions and never calls listAgents when it matches', async () => {
+test('a record counts as waiting only while its local child is listed as running or initializing', async () => {
   const home = mkdtempSync(join(tmpdir(), 'question-push-delegations-'));
+  const messages = [];
+  const log = (m) => messages.push(m);
+  const record = { callerAgentId: 'main-1', childAgentId: 'child-local' };
+  const listed = (overrides) => async () => ({ entries: [{ agent: { id: 'child-local', archivedAt: null, status: 'running', ...overrides } }], pageInfo: { hasMore: false, nextCursor: null } });
   try {
-    writeFileSync(join(home, 'finish-subscriptions.json'), JSON.stringify([
-      { callerAgentId: 'main-1', childAgentId: 'child-remote' },
-    ]));
-    const result = await hasPendingDelegations({
-      paseoHome: home,
-      callerAgentId: 'main-1',
-      listAgents: async () => { throw new Error('listAgents must not be called'); },
-    });
-    assert.deepEqual(result, { pending: true, source: 'finish-subscription', childIds: ['child-remote'] });
+    writeFileSync(join(home, 'finish-subscriptions.json'), JSON.stringify([record]));
+    for (const status of ['running', 'initializing']) {
+      assert.deepEqual(await hasPendingDelegations({ paseoHome: home, callerAgentId: 'main-1', listAgents: listed({ status }), log }),
+        { pending: true, source: 'finish-subscription', childIds: ['child-local'] });
+    }
+    messages.length = 0;
+    for (const overrides of [{ status: 'idle' }, { status: 'closed' }, { status: 'error' }, { archivedAt: '2026-12-09T00:00:00.000Z' }]) {
+      assert.deepEqual(await hasPendingDelegations({ paseoHome: home, callerAgentId: 'main-1', listAgents: listed(overrides), log }),
+        { pending: false, source: 'none', childIds: [] }, JSON.stringify(overrides));
+      assert.ok(messages.at(-1).includes('Stale finish-subscription ignored; child=child-lo; state=ended'));
+    }
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
 });
 
-test('hasPendingDelegations falls back to local children and fails open when listAgents rejects', async () => {
+test('a local child missing from the list, or any record while the list fails, waits within the grace period only', async () => {
   const home = mkdtempSync(join(tmpdir(), 'question-push-delegations-'));
   const messages = [];
+  const log = (m) => messages.push(m);
+  let now = 1_700_000_000_000;
+  const firstSeen = new DelegationFirstSeen(join(home, 'plugin-data', 'question-push', 'delegation-first-seen.json'), log);
+  const empty = async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } });
+  const failing = async () => { throw Object.assign(new Error('daemon offline'), { code: 'ECONNRESET' }); };
+  const check = (listAgents, extra = {}) => hasPendingDelegations({ paseoHome: home, callerAgentId: 'main-1', listAgents, firstSeen, now: () => now, log, ...extra });
+  try {
+    writeFileSync(join(home, 'finish-subscriptions.json'), JSON.stringify([
+      { callerAgentId: 'main-1', childAgentId: 'child-local' },
+      { callerAgentId: 'main-1', childAgentId: 'child-remote', serverId: 'srv_cage' },
+    ]));
+    // Neither child can be checked: the local one is not listed and the other host cannot be asked.
+    const waiting = { pending: true, source: 'finish-subscription', childIds: ['child-local', 'child-remote'] };
+    assert.deepEqual(await check(empty), waiting);
+    assert.deepEqual(await check(failing), waiting);
+    assert.ok(messages.includes('agents.list failed during delegation check; code=ECONNRESET'));
+
+    // The grace period counts from the first sighting, not from the latest check.
+    now += UNKNOWN_CHILD_GRACE_MS - 1;
+    assert.deepEqual(await check(empty), waiting);
+    now += 1;
+    assert.deepEqual(await check(failing), { pending: false, source: 'none', childIds: [] });
+    assert.equal(messages.filter((m) => m.includes('state=overdue')).length, 2);
+
+    // A record that disappears is forgotten, so the same child registered again gets a new grace period.
+    writeFileSync(join(home, 'finish-subscriptions.json'), JSON.stringify([{ callerAgentId: 'main-1', childAgentId: 'child-remote', serverId: 'srv_cage' }]));
+    assert.deepEqual(await check(empty), { pending: false, source: 'none', childIds: [] });
+    const stored = JSON.parse(readFileSync(join(home, 'plugin-data', 'question-push', 'delegation-first-seen.json'), 'utf8'));
+    assert.deepEqual(Object.keys(stored.seen), ['["main-1","srv_cage","child-remote"]']);
+    writeFileSync(join(home, 'finish-subscriptions.json'), JSON.stringify([{ callerAgentId: 'main-1', childAgentId: 'child-local' }]));
+    assert.deepEqual(await check(empty), { pending: true, source: 'finish-subscription', childIds: ['child-local'] });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a cross-host child is judged by its own host when that host can be asked', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'question-push-delegations-'));
+  const messages = [];
+  const log = (m) => messages.push(m);
+  const asked = [];
+  const record = { callerAgentId: 'main-1', childAgentId: 'child-remote', serverId: 'srv_cage' };
+  const remoteChild = async (serverId, childId) => { asked.push([serverId, childId]); return answers.shift(); };
+  let answers;
+  const check = () => hasPendingDelegations({ paseoHome: home, callerAgentId: 'main-1', remoteChild, log });
+  try {
+    writeFileSync(join(home, 'finish-subscriptions.json'), JSON.stringify([record]));
+    answers = [{ status: 'running', archivedAt: null }];
+    assert.deepEqual(await check(), { pending: true, source: 'finish-subscription', childIds: ['child-remote'] });
+    answers = [{ status: 'idle', archivedAt: null }, null, { status: 'running', archivedAt: '2026-12-01T00:00:00.000Z' }];
+    for (let i = 0; i < 3; i += 1) {
+      assert.deepEqual(await check(), { pending: false, source: 'none', childIds: [] });
+    }
+    assert.deepEqual(asked, Array.from({ length: 4 }, () => ['srv_cage', 'child-remote']));
+    assert.equal(messages.filter((m) => m.includes('state=ended')).length, 3);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a child created without a record is still caught by the local list, and a failing list fails open', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'question-push-delegations-'));
+  const messages = [];
+  const log = (m) => messages.push(m);
   try {
     const local = await hasPendingDelegations({
       paseoHome: home,
@@ -667,7 +866,7 @@ test('hasPendingDelegations falls back to local children and fails open when lis
         ],
         pageInfo: { hasMore: false, nextCursor: null },
       }),
-      log: (m) => messages.push(m),
+      log,
     });
     assert.deepEqual(local, { pending: true, source: 'local-child', childIds: ['child-local'] });
 
@@ -675,7 +874,7 @@ test('hasPendingDelegations falls back to local children and fails open when lis
       paseoHome: home,
       callerAgentId: 'main-1',
       listAgents: async () => { throw new Error('daemon offline'); },
-      log: (m) => messages.push(m),
+      log,
     });
     assert.deepEqual(failed, { pending: false, source: 'none', childIds: [] });
     assert.equal(messages.length, 1);

@@ -2,7 +2,7 @@ import type { PluginServerContext, PluginHookAgent, PluginHookContext } from '@g
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createNotifier, errorFingerprint, isMainAgent, type NotifyAgent } from './server/notify.ts';
-import { hasPendingDelegations } from './server/delegations.ts';
+import { DelegationFirstSeen, hasPendingDelegations } from './server/delegations.ts';
 import { collectAllAgentPages } from './server/agents.ts';
 import { ActivityTracker } from './server/activity.ts';
 import { currentTurnItems } from './server/operations.ts';
@@ -16,6 +16,15 @@ export default function contribute(server: PluginServerContext) {
   const home = process.env.PASEO_HOME?.trim() || join(homedir(), '.paseo');
   const preferences = server.registerSettings(notificationPreferences);
   const log = (message: string) => console.log(`[question-push] ${message}`);
+  // The daemon's delegation records carry no time; the plugin keeps its own first-seen times next to its data.
+  const firstSeen = new DelegationFirstSeen(join(home, 'plugin-data', 'question-push', 'delegation-first-seen.json'), log);
+  /** Asks the host that runs a cross-host child about it; the temporary host client is released right after. */
+  const remoteChild = (paseo: PluginHookContext['paseo']) => typeof paseo.hosts?.client === 'function'
+    ? async (serverId: string, childId: string) => {
+      const host = await paseo.hosts.client(serverId);
+      try { return (await host.agents.ref(childId).refresh())?.agent ?? null; } finally { await host.dispose().catch(() => {}); }
+    }
+    : undefined;
   const notifier = createNotifier({
     send: (input) => server.notifications.send(input),
     log,
@@ -178,10 +187,12 @@ export default function contribute(server: PluginServerContext) {
           paseoHome: home,
           callerAgentId: agent.id,
           listAgents: (options) => context.paseo.agents.list(options),
+          remoteChild: remoteChild(context.paseo),
+          firstSeen,
           log,
         });
         if (delegations.pending) {
-          log(`Skipped waiting-parent notification; reason=${delegations.source}; agent=${agent.id}; request=turn:${turnKey}`);
+          log(`Skipped waiting-parent notification; reason=${delegations.source}; agent=${agent.id}; request=turn:${turnKey}; children=${delegations.childIds.map((id) => id.slice(0, 8)).join(',')}`);
           return;
         }
       }
@@ -211,9 +222,12 @@ export default function contribute(server: PluginServerContext) {
         paseoHome: home,
         callerAgentId: agent.id,
         listAgents: (options) => state.context.paseo.agents.list(options),
+        remoteChild: remoteChild(state.context.paseo),
+        firstSeen,
         log,
       });
       if (delegations.pending) {
+        log(`Skipped waiting-parent stall alert; reason=${delegations.source}; agent=${agent.id}; children=${delegations.childIds.map((id) => id.slice(0, 8)).join(',')}`);
         tracker.observe(alert.agentId, Date.now());
         continue;
       }

@@ -10,7 +10,8 @@ export type NotifyAgent = {
 };
 export type NotifyEvent = { agent: NotifyAgent; request: NotificationRequest };
 
-const CHILD_ROLE_LABEL_KEYS = ['dsh-orchestrator.role', 'cross-host-orchestrator.role', 'role'] as const;
+/** Label keys that mark a worker session. Each is written by the plugin named in it; keep only keys with a writer. */
+const CHILD_ROLE_LABEL_KEYS = ['dsh-orchestrator.role', 'role'] as const;
 const CHILD_ROLE_VALUE = /^(worker|subagent|sub-agent|child)$/i;
 
 export function isMainAgent(agent: Pick<NotifyAgent, 'parentAgentId' | 'labels' | 'background'>): boolean {
@@ -48,10 +49,14 @@ export function errorFingerprint(message: string): string {
   return createHash('sha1').update(message).digest('hex').slice(0, 12);
 }
 
+/** How long to wait before the single repeat of a send that threw, which is typically a channel reconnecting. */
+export const SEND_RETRY_DELAY_MS = 3000;
+
 export function createNotifier(options: {
   send: (input: PluginNotificationSendInput) => Promise<PluginNotificationSendResult>;
   log: (message: string) => void;
   isEnabled?: (event: NotifyEvent) => Promise<boolean>;
+  retryDelayMs?: number;
 }) {
   const handled = new Set<string>();
   const inFlight = new Set<string>();
@@ -84,15 +89,25 @@ export function createNotifier(options: {
         const title = kind === 'error' ? 'Paseo：会话执行失败'
           : kind === 'stalled' ? `Paseo：${event.request.label || '20 分钟'}无进展`
           : `Paseo：${event.request.label || '会话'}已结束`;
-        const result = await options.send({
+        const input: PluginNotificationSendInput = {
           title: plainPreview(title, 100),
           body: notificationBody(event.agent.title, event.request),
           key: notificationKey(kind, event.agent.id, event.request.id),
           open: { type: 'agent', agentId: event.agent.id },
           data: { kind },
+        };
+        // A send that throws is given one quiet repeat, since the channel may be reconnecting. A result
+        // such as deduplicated or rate_limited is the host's final answer and is never retried, and a
+        // repeat that fails again ends the event, so no event can bombard the phone.
+        const result = await options.send(input).catch(async (error: unknown) => {
+          if (stopped) throw error;
+          options.log(`Delivery failed; repeating once; agent=${event.agent.id}; request=${event.request.id}`);
+          await new Promise<void>((resolve) => setTimeout(resolve, options.retryDelayMs ?? SEND_RETRY_DELAY_MS));
+          if (stopped) throw error;
+          return options.send(input);
         });
         // Every outcome is final: deduplicated/rate_limited are logged, never retried, and a
-        // failed send is not re-attempted either, so no event can bombard the phone.
+        // failed repeat is not attempted again either.
         remember(dedupKey);
         if (result.status === 'sent') {
           options.log(`Delivered ${kind} notification; agent=${event.agent.id}; request=${event.request.id}`);

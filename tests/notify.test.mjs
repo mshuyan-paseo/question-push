@@ -16,11 +16,12 @@ function notifierProbe(options = {}) {
   const notifier = createNotifier({
     send: async (input) => {
       sent.push(input);
-      if (options.throwOnSend) throw new Error('daemon offline');
+      if (typeof options.throwOnSend === 'function' ? options.throwOnSend(sent.length) : options.throwOnSend) throw new Error('daemon offline');
       return typeof result === 'function' ? result(sent.length) : result;
     },
     log: (message) => logs.push(message),
     isEnabled: options.isEnabled ?? (async () => true),
+    retryDelayMs: options.retryDelayMs ?? 0,
   });
   return { notifier, sent, logs, setResult: (value) => { result = value; } };
 }
@@ -125,13 +126,37 @@ test('rate_limited result is logged without retry bombardment', async () => {
   assert.ok(probe.logs.some((l) => l.includes('Notification rate_limited')));
 });
 
-test('a failed send is logged and never retried', async () => {
+test('a send that throws is repeated once after a pause and then delivered exactly once', async () => {
+  // The first attempt hits a channel that is reconnecting; the single repeat goes through.
+  const probe = notifierProbe({ throwOnSend: (count) => count === 1 });
+  const event = { agent: mainAgent(), request: { id: 'turn:1000:1', kind: 'finished', preview: 'done' } };
+  await probe.notifier.notify(event);
+  await probe.notifier.notify(event);
+  assert.equal(probe.sent.length, 2);
+  assert.deepEqual(probe.sent[1], probe.sent[0]);
+  assert.ok(probe.logs.some((l) => l.includes('Delivery failed; repeating once; agent=main-agent')));
+  assert.ok(probe.logs.some((l) => l.includes('Delivered finished notification; agent=main-agent')));
+  assert.ok(!probe.logs.some((l) => l.startsWith('Delivery failed; agent=')));
+});
+
+test('a send that throws again after its one repeat ends the event, which is never attempted a third time', async () => {
   const probe = notifierProbe({ throwOnSend: true });
   const event = { agent: mainAgent(), request: { id: 'turn:1000:1', kind: 'error', preview: 'boom' } };
   await probe.notifier.notify(event);
   await probe.notifier.notify(event);
-  assert.equal(probe.sent.length, 1);
+  assert.equal(probe.sent.length, 2);
+  assert.equal(probe.logs.filter((l) => l.includes('repeating once')).length, 1);
   assert.ok(probe.logs.some((l) => l.includes('Delivery failed; agent=main-agent')));
+});
+
+test('stopping during the repeat pause sends nothing more', async () => {
+  const probe = notifierProbe({ throwOnSend: true, retryDelayMs: 50 });
+  const pending = probe.notifier.notify({ agent: mainAgent(), request: { id: 'turn:1', kind: 'finished', preview: 'done' } });
+  // The first attempt has thrown and the repeat is waiting for its pause to end.
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  probe.notifier.stop();
+  await pending;
+  assert.equal(probe.sent.length, 1);
 });
 
 test('disabled preferences suppress delivery', async () => {
@@ -181,8 +206,9 @@ test('isMainAgent rejects cross-host parent-server labels', () => {
   assert.equal(isMainAgent({ parentAgentId: null, labels: { 'paseo.parent-agent-id': 'main-1', 'paseo.parent-server-id': 'srv_remote' } }), false);
 });
 
-test('isMainAgent rejects orchestrator worker role labels', () => {
-  for (const key of ['dsh-orchestrator.role', 'cross-host-orchestrator.role', 'role']) {
+test('isMainAgent rejects the role labels that have a writer', () => {
+  // `dsh-orchestrator.role` is written by dsh-orchestrator; no plugin writes `cross-host-orchestrator.role`.
+  for (const key of ['dsh-orchestrator.role', 'role']) {
     for (const role of ['worker', 'subagent', 'sub-agent', 'child', 'Worker', ' CHILD ']) {
       assert.equal(isMainAgent({ parentAgentId: null, labels: { [key]: role } }), false, `${key}=${role}`);
     }
@@ -190,6 +216,8 @@ test('isMainAgent rejects orchestrator worker role labels', () => {
   assert.equal(isMainAgent({ parentAgentId: null, labels: { role: 'orchestrator' } }), true);
   assert.equal(isMainAgent({ parentAgentId: null, labels: { 'dsh-orchestrator.role': 'planner' } }), true);
   assert.equal(isMainAgent({ parentAgentId: null, labels: { role: 42 } }), true);
+  // A label no plugin writes is not treated as a role, so a session carrying it stays a main session.
+  assert.equal(isMainAgent({ parentAgentId: null, labels: { 'cross-host-orchestrator.role': 'worker' } }), true);
 });
 
 test('stale settings cannot re-enable removed notification categories', () => {
