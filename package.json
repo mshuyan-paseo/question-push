@@ -4,16 +4,20 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test tests/*.test.mjs",
+    "test": "node --test tests/*.test.mjs && npm run test:ui-structure",
+    "test:ui-structure": "node --experimental-strip-types --import ./scripts/ui-structure/node-test-adapter.mjs --test tests/ui-structure/*.test.ts",
     "typecheck": "tsc --noEmit",
-    "build:check": "node scripts/check-import-boundary.mjs && node scripts/check-ui-contract.mjs"
+    "build:check": "node scripts/check-host-compile.mjs && node scripts/check-ui-contract.mjs"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.20.3",
     "@types/node": "^24.10.0",
     "@types/react": "~19.2.0",
+    "@types/react-test-renderer": "19.3.1",
+    "esbuild": "0.28.2",
     "react": "^19.2.3",
     "react-native": "^0.81.5",
+    "react-test-renderer": "19.2.3",
     "typescript": "^5.9.3",
     "zod": "4.4.3"
   }

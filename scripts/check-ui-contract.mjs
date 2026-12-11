@@ -4,45 +4,39 @@ import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
 /**
- * Static host-settings UI layout contract gate (COMMON-R6 §3 reference implementation, revision 2: U5).
+ * Static host-settings UI layout contract gate — canonical-v3 (FAST HINT ONLY).
  *
- * The Paseo host settings components are FULL setting rows, not inline controls:
- *   - SettingsRow / SettingsSwitch / SettingsSelect / SettingsInput / SettingsAction render a
- *     SettingsRow with a flexBasis:160 label area (wrapping on compact screens); SettingsCard wraps
- *     every direct child in a divider row container.
- *   - SettingsSection.trailing is rendered by HeadingTrailing with { height: 0, flexShrink: 1 } —
- *     a heading-only slot for tiny icons; text buttons collapse to a sliver on narrow screens.
+ * 快速提示：本脚本只做零误报的字面量/直接结构检测，不再作为结构正确性的证明。
+ * 结构正确性以 scripts/ui-structure 的运行时检查（G2，渲染真实组件树）为准。
+ * (GATE-REDESIGN §3.4; SPIKE-REPORT §3.6.)
  *
- * Rules enforced on every local source file reachable from the client entry (index.client.ts(x)):
- *   U1: SettingsSection must not use the `trailing` attribute (other components' trailing slots,
- *       e.g. SidebarRow, are not constrained).
- *   U2: row components' nearest JSX element ancestor must be SettingsCard / SettingsSection
- *       (Fragment / conditional expressions / .map() callbacks are transparent), or the row must
- *       be the (transparent) root return value of a custom component. Embedding rows in View /
- *       Pressable / ScrollView / Text etc. is forbidden; inline switches must use react-native
- *       Switch with an accessibilityLabel.
+ * Retained rules (behavior unchanged from canonical-v2):
+ *   U1: SettingsSection must not use the `trailing` attribute (HeadingTrailing is a
+ *       heading-only slot: height:0, flexShrink:1 — text buttons collapse on narrow screens).
  *   U3: row components' `label` must not be an empty / whitespace-only string literal.
- *   U4: SettingsCard must not nest inside another SettingsCard at any JSX depth.
- *   U5: SettingsCard draws a divider only between its DIRECT children — the host maps
- *       React Children.toArray(children), which flattens arrays but NOT Fragments or custom
- *       components (Paseo packages/app/src/components/settings/index.tsx, v0.20.3). So:
- *       (a) a Fragment reaching a SettingsCard child slot (directly, via conditionals or a .map
- *           callback) must not carry two or more elements;
- *       (b) a custom component's root return must not be a Fragment carrying two or more elements
- *           that include a row component — at the call site it is ONE card child, so its rows
- *           render without dividers. Return a single row, render a whole SettingsCard, or inline
- *           the rows at the call site (one conditional per row, or a keyed array).
+ *   U4: SettingsCard must not nest inside another SettingsCard at any JSX depth (same file).
+ *   U5a: a Fragment reaching a SettingsCard child slot (directly, via conditionals or a .map
+ *       callback) must not carry two or more elements — the host SettingsCard draws dividers
+ *       only between DIRECT children (Children.toArray flattens arrays, not Fragments or
+ *       components; Paseo v0.20.3 packages/app/src/components/settings/index.tsx, COMMON §5.1).
+ *
+ * Removed in v3 (do NOT re-add; the runtime G2 check covers these classes by construction):
+ *   U2 "nearest JSX element ancestor" heuristic — false-positived legal patterns
+ *       (children passthrough, single-row variable roots, aliased Fragments/cards: R4 S4,
+ *       SPIKE §3.3(a) fixtures N/R/S/T render clean).
+ *   U5b "component root returns a multi-row Fragment" — call-site dependent (legal when the
+ *       component is used outside a card); the runtime U5 "at most one row per card slot"
+ *       catches exactly the harmful cases (SPIKE §3.3, GATE-REDESIGN §3.3/§3.4).
  *
  * Parsing uses the TypeScript AST (ScriptKind per extension), never regex over source text.
- * The script is self-contained and only depends on DEFAULT_ROOT (the repository root derived from
- * its own location), so other plugin repositories can reuse it verbatim.
+ * Self-contained; only depends on DEFAULT_ROOT (repository root derived from its own location),
+ * so every plugin repository reuses it verbatim (canonical-gates-v3.sha256).
  */
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_ROOT = resolve(dirname(SCRIPT_PATH), '..');
 
 const ROW_COMPONENTS = new Set(['SettingsRow', 'SettingsSwitch', 'SettingsSelect', 'SettingsInput', 'SettingsAction']);
-const ROW_CONTAINERS = new Set(['SettingsCard', 'SettingsSection']);
 const CARD_DIVIDER_NOTE = 'the host SettingsCard draws dividers only between its direct children (Children.toArray flattens arrays, not Fragments or components)';
 
 function scriptKindFor(filePath) {
@@ -236,18 +230,6 @@ function fragmentElements(fragment, out = []) {
 
 const renderedCount = (elements) => elements.reduce((sum, element) => sum + (element.many ? 2 : 1), 0);
 
-/** Capitalized function components: `function Name()`, `const Name = () =>`, `const Name = memo(() =>)`. */
-function componentFunction(node) {
-  if (ts.isFunctionDeclaration(node) && node.name && /^[A-Z]/.test(node.name.text)) return { name: node.name.text, fn: node };
-  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && /^[A-Z]/.test(node.name.text) && node.initializer) {
-    let init = node.initializer;
-    while (ts.isParenthesizedExpression(init)) init = init.expression;
-    if (ts.isCallExpression(init) && init.arguments.length > 0) init = init.arguments[0];
-    if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) return { name: node.name.text, fn: init };
-  }
-  return null;
-}
-
 function checkFile(file, src, violations) {
   const sourceFile = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true, scriptKindFor(file));
   const lineOf = (node) => sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
@@ -273,31 +255,6 @@ function checkFile(file, src, violations) {
       if (labelText !== undefined && labelText.trim() === '') {
         report('U3', label ?? node, `${tag}.label must not be an empty/whitespace string literal; use a meaningful label (hint for descriptions) or plain Text.`);
       }
-
-      // U2: nearest JSX element ancestor, transparent through Fragment / expressions /
-      // conditionals / .map callbacks / attribute slots.
-      let nearest = null;
-      let sawReturnContext = false;
-      for (let i = ancestors.length - 1; i >= 0; i -= 1) {
-        const ancestor = ancestors[i];
-        if (isJsxElementNode(ancestor)) {
-          // Explicit <Fragment> (and React.Fragment) is transparent exactly like <>...</>.
-          if (jsxTagName(ancestor) === 'Fragment') continue;
-          nearest = ancestor;
-          break;
-        }
-        if (ts.isReturnStatement(ancestor) || (ts.isArrowFunction(ancestor) && !ts.isBlock(ancestor.body))) {
-          sawReturnContext = true;
-        }
-      }
-      if (nearest) {
-        const nearestTag = jsxTagName(nearest);
-        if (!ROW_CONTAINERS.has(nearestTag ?? '')) {
-          report('U2', node, `${tag} is a full settings row but its nearest JSX element ancestor is <${nearestTag ?? '?'}>; rows may only sit directly in SettingsCard/SettingsSection (Fragment/conditional/.map transparent) or be a custom component's root return. Use react-native Switch (with accessibilityLabel) for inline switches.`);
-        }
-      } else if (!sawReturnContext) {
-        report('U2', node, `${tag} is a full settings row but is neither placed in SettingsCard/SettingsSection nor returned as a custom component's root value.`);
-      }
     }
 
     if (tag === 'SettingsCard' && ts.isJsxElement(node)) {
@@ -321,24 +278,10 @@ function checkFile(file, src, violations) {
     }
   };
 
-  const checkComponent = (component) => {
-    for (const expression of returnedExpressions(component.fn)) {
-      for (const unit of slotUnits(expression)) {
-        if (!isFragmentNode(unit.node)) continue;
-        const elements = fragmentElements(unit.node);
-        if (renderedCount(elements) >= 2 && elements.some((element) => ROW_COMPONENTS.has(jsxTagName(element.node) ?? ''))) {
-          report('U5', unit.node, `${component.name} returns several elements including settings rows in a Fragment; inside a SettingsCard <${component.name}/> is ONE child, so ${CARD_DIVIDER_NOTE}. Return a single row, render a whole SettingsCard, or inline the rows at the call site.`);
-        }
-      }
-    }
-  };
-
   const visit = (node) => {
     if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node)) {
       checkJsxElement(node);
     }
-    const component = componentFunction(node);
-    if (component) checkComponent(component);
     ancestors.push(node);
     ts.forEachChild(node, visit);
     ancestors.pop();
@@ -365,12 +308,12 @@ export function checkUiContract(root = DEFAULT_ROOT) {
 if (process.argv[1] && resolve(process.argv[1]) === SCRIPT_PATH) {
   const result = checkUiContract();
   if (result.violations.length > 0) {
-    console.error('UI contract check FAILED: host settings layout rules U1-U5 violated.');
+    console.error('UI contract check FAILED (fast hint): host settings layout rules U1/U3/U4/U5a violated.');
     for (const v of result.violations) {
       console.error(`  ${v.file}:${v.line}: [${v.rule}] ${v.message}`);
     }
     process.exitCode = 1;
   } else {
-    console.log(`UI contract check passed: ${result.scanned.length} client-reachable source files; U1-U5 clean.`);
+    console.log(`UI contract check passed (fast hint): ${result.scanned.length} client-reachable source files; U1/U3/U4/U5a clean. Structural correctness is proven by scripts/ui-structure runtime tests.`);
   }
 }

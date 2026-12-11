@@ -20,12 +20,11 @@
     "client/**/*.ts",
     "client/**/*.tsx",
     "server/**/*.ts",
-    "shared/**/*.ts"
+    "shared/**/*.ts",
+    "tests/ui-structure/**/*.ts",
+    "tests/ui-structure/**/*.tsx"
   ],
   "exclude": [
-    "node_modules/**/*",
-    "tests/**/*",
-    "**/*.test.ts",
-    "**/*.test.tsx"
+    "node_modules/**/*"
   ]
 }

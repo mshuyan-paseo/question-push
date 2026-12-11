@@ -1,7 +1,7 @@
 export interface UiContractViolation {
   file: string;
   line: number;
-  rule: "U1" | "U2" | "U3" | "U4" | "U5";
+  rule: "U1" | "U3" | "U4" | "U5";
   message: string;
 }
 
