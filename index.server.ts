@@ -1,4 +1,5 @@
 import type { PluginServerContext, PluginHookAgent, PluginHookContext } from '@getpaseo/plugin/server';
+import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createNotifier, errorFingerprint, isMainAgent, type NotifyAgent } from './server/notify.ts';
@@ -40,10 +41,37 @@ export default function contribute(server: PluginServerContext) {
   const removePreferencesListener = preferences.subscribe(updateThreshold);
   void preferences.read().then(updateThreshold).catch(() => {});
   const watched = new Map<string, { agent: NotifyAgent; context: PluginHookContext; unsubscribe: () => void; lastOutput: string; preview: string; historySignature: string; polling: boolean }>();
-  const turnKeys = new Map<string, string>();
+  // Notification dedup keys align with the host's turn identity instead of any shared state
+  // written by other hooks (A4-F1 rework, main-control approved rule):
+  // - a non-null event.turnId IS the host's turn identity (lifecycle.d.ts:164-168 reads turns by
+  //   turnId; the daemon guarantees turn_started always carries one, agent-manager.js:228-231);
+  // - a null terminal only happens when no turn is active (agent-manager.js:232-236), i.e. a
+  //   late/duplicate terminal of the just-settled turn, so it attributes to the last started
+  //   turnId and is correctly deduped against that turn's own notification;
+  // - with neither available, an instance-unique key (nonce + synchronous epoch) prefers
+  //   over-push to swallowing. The plugin does not promise stronger uniqueness than the host.
+  // INSTANCE_NONCE is generated once per contribute(); lastStartedTurnId is written only at the
+  // turn.before synchronous entry, never deleted on close (a late null terminal still attributes
+  // to the just-settled turn), and cleared on stop. Its growth is the same accepted Q-L2 tradeoff
+  // as endedAgents (tens of bytes per session).
+  const INSTANCE_NONCE = randomUUID();
+  const lastStartedTurnId = new Map<string, string>();
   const endedAgents = new Set<string>();
   const revisions = new Map<string, number>();
   const changed = (id: string) => revisions.set(id, (revisions.get(id) || 0) + 1);
+  // A4-F1 (C3): the daemon dispatches notification hooks fire-and-forget and every main-session
+  // hook awaits its own unordered fetchAgent RPC, so an old turn's continuation can land after a
+  // newer turn event already replaced the state. Each turn-lifecycle event bumps a per-agent
+  // epoch synchronously at entry (before any await); permission events capture the current epoch;
+  // every continuation re-checks it after the identity await so a stale landing never kills,
+  // resurrects or pollutes the state owned by a newer turn.
+  const turnEpochs = new Map<string, number>();
+  const bumpTurnEpoch = (id: string): number => {
+    const epoch = (turnEpochs.get(id) ?? 0) + 1;
+    turnEpochs.set(id, epoch);
+    return epoch;
+  };
+  const currentTurnEpoch = (id: string): number => turnEpochs.get(id) ?? 0;
   const resolveIdentity = async (agent: PluginHookAgent, context: PluginHookContext): Promise<NotifyAgent> => {
     const handle = context.paseo.agents.ref(agent.id);
     const sync: NotifyAgent = { ...agent, labels: handle.current()?.labels ?? null };
@@ -108,7 +136,8 @@ export default function contribute(server: PluginServerContext) {
     };
     if (!isMainAgent(agent)) return;
     stopWatching(agent.id);
-    turnKeys.set(agent.id, `${Date.now()}:${tracker.start(agent.id, Date.now())}`);
+    // The stall watchdog still needs its per-turn generation; notification keys no longer use it.
+    tracker.start(agent.id, Date.now());
     const unsubscribe = context.paseo.agents.ref(agent.id).timeline.subscribe(({ event }) => {
       const state = watched.get(agent.id);
       if (event.type === 'error') { tracker.pause(agent.id, '@observation'); return; }
@@ -142,12 +171,30 @@ export default function contribute(server: PluginServerContext) {
     }).catch(() => { initialized = false; });
   };
   // Every hook re-checks stopped after its identity await: a refresh that lands after stop must
-  // not write changed/endedAgents/tracker state or acquire any resource.
+  // not write changed/endedAgents/tracker state or acquire any resource. Turn-lifecycle hooks
+  // additionally re-check their synchronous turn epoch so a late landing from an older turn
+  // never touches the state owned by a newer turn (A4-F1).
   const hookRemovers = [
-    server.addHook('agent.turn.before', async (event, context) => { const agent = await resolveIdentity(event.agent, context); if (stopped || !isMainAgent(agent)) return; changed(agent.id); endedAgents.delete(agent.id); bootstrap(context); watch(agent, context); }),
-    server.addHook('agent.permission.before', async (event, context) => {
+    server.addHook('agent.turn.before', async (event, context) => {
+      const epoch = bumpTurnEpoch(event.agent.id);
+      // Synchronous entry, before any await: remember the host's turn identity so a later null
+      // terminal (late/duplicate terminal of this turn) attributes to it. turn_started always
+      // carries a turnId (agent-manager.js:228-231); only non-null values are recorded.
+      if (event.turnId) lastStartedTurnId.set(event.agent.id, event.turnId);
       const agent = await resolveIdentity(event.agent, context);
       if (stopped || !isMainAgent(agent)) return;
+      // A newer turn.after/close.after/turn.before already landed synchronously: this stale
+      // continuation must neither delete endedAgents nor start a zombie watch.
+      if (currentTurnEpoch(agent.id) !== epoch) return;
+      changed(agent.id); endedAgents.delete(agent.id); bootstrap(context); watch(agent, context);
+    }),
+    server.addHook('agent.permission.before', async (event, context) => {
+      const epoch = currentTurnEpoch(event.agent.id);
+      const agent = await resolveIdentity(event.agent, context);
+      if (stopped || !isMainAgent(agent)) return;
+      // A turn boundary was crossed while the identity RPC was in flight: do not create or
+      // tamper with the watch/tracker owned by the newer turn.
+      if (currentTurnEpoch(agent.id) !== epoch) return;
       changed(agent.id);
       bootstrap(context);
       if (!tracker.has(agent.id)) watch(agent, context);
@@ -155,27 +202,56 @@ export default function contribute(server: PluginServerContext) {
       tracker.pause(agent.id, event.request.id);
     }),
     server.addHook('agent.permission.after', async (event, context) => {
+      const epoch = currentTurnEpoch(event.agent.id);
       const agent = await resolveIdentity(event.agent, context);
       if (stopped || !isMainAgent(agent)) return;
+      if (currentTurnEpoch(agent.id) !== epoch) return;
       changed(agent.id);
       if (!tracker.has(agent.id) && !endedAgents.has(agent.id)) watch(agent, context);
       tracker.resume(agent.id, event.requestId, Date.now());
     }),
-    server.addHook('agent.close.after', async (event, context) => { const agent = await resolveIdentity(event.agent, context); if (stopped || !isMainAgent(agent)) return; changed(agent.id); endedAgents.add(agent.id); stopWatching(agent.id); turnKeys.delete(agent.id); }),
-    server.addHook('agent.turn.after', async (event, context) => {
+    server.addHook('agent.close.after', async (event, context) => {
+      const epoch = bumpTurnEpoch(event.agent.id);
       const agent = await resolveIdentity(event.agent, context);
       if (stopped || !isMainAgent(agent)) return;
       changed(agent.id);
-      endedAgents.add(agent.id);
+      // A reopened turn (or any newer turn event) already owns the state: a late close
+      // must not end the agent or stop its watch. lastStartedTurnId is deliberately kept:
+      // a late null terminal still attributes to the just-settled turn.
+      if (currentTurnEpoch(agent.id) !== epoch) return;
+      endedAgents.add(agent.id); stopWatching(agent.id);
+    }),
+    server.addHook('agent.turn.after', async (event, context) => {
+      const epoch = bumpTurnEpoch(event.agent.id);
+      // Synchronous entry, before any await: derive this event's dedup key from its OWN turn
+      // identity, never from shared state another hook may have rewritten (the old turnKeys read
+      // let a late completion steal the new turn's key and swallow its notification). Non-null
+      // turnId is the host's turn identity; null attributes to the last started turn (matching
+      // agent-manager.js:232-236); with neither, an instance-unique key prefers over-push to
+      // swallowing. No Date.now() prefix: redelivery of the same event must dedup.
+      const turnKey = event.turnId ?? lastStartedTurnId.get(event.agent.id) ?? `untracked:${INSTANCE_NONCE}:${epoch}`;
+      const agent = await resolveIdentity(event.agent, context);
+      if (stopped || !isMainAgent(agent)) return;
+      changed(agent.id);
+      const isCurrentEpoch = currentTurnEpoch(agent.id) === epoch;
+      // A newer turn already landed: this late turn-end must not mark the agent ended.
+      if (isCurrentEpoch) endedAgents.add(agent.id);
       bootstrap(context);
-      const turnKey = turnKeys.get(agent.id) || `${Date.now()}:${event.turnId}`;
       const endingState = watched.get(agent.id);
-      if (event.outcome.kind === 'canceled') { stopWatching(agent.id); return; }
+      if (event.outcome.kind === 'canceled') {
+        // Only the current epoch may stop the watch; a late canceled must not kill the
+        // new turn's subscription and stall observation. No notification either way.
+        if (isCurrentEpoch) stopWatching(agent.id);
+        return;
+      }
       await reconcile(agent.id, true);
       // Stop may land during this wait; the continuation must not start any further host read,
       // file write, log line or notification.
       if (stopped) return;
-      if (watched.get(agent.id) === endingState) stopWatching(agent.id);
+      // Re-check the epoch after the reconcile wait: a newer turn.before may have landed
+      // during it. The completion/failure notification below still goes out (turnId-filtered),
+      // but the new turn's watch must survive.
+      if (currentTurnEpoch(agent.id) === epoch && watched.get(agent.id) === endingState) stopWatching(agent.id);
       let label = '';
       let preview = '';
       if (event.outcome.kind === 'failed') {
@@ -259,8 +335,9 @@ export default function contribute(server: PluginServerContext) {
     clearInterval(timer);
     for (const remove of hookRemovers) remove();
     for (const id of watched.keys()) stopWatching(id);
-    turnKeys.clear();
+    lastStartedTurnId.clear();
     endedAgents.clear();
     revisions.clear();
+    turnEpochs.clear();
   };
 }

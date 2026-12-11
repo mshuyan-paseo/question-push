@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "test": "node --test tests/*.test.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "build:check": "node scripts/check-import-boundary.mjs"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.20.3",

@@ -1321,3 +1321,347 @@ test('concurrent first-seen saves for different callers keep every key and log n
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+// A4-F1 (deep-audit-r6 group4 §4, C3): the daemon dispatches notification hooks
+// fire-and-forget and every main-session hook awaits its own unordered fetchAgent
+// RPC, so an old turn's continuation can land AFTER a newer turn event already
+// replaced the watched state. The fix is a per-agent synchronous turn epoch:
+// turn.before / turn.after / close.after bump it at entry (before any await),
+// permission hooks capture it, and every continuation re-checks it afterwards.
+// These tests drive the RPC landing order with manual deferreds — never sleeps.
+
+// `gated=false`: identity resolves from the cached snapshot (labels {}), no refresh.
+// `gated=true`: every resolveIdentity must await the next deferred pushed to `gates`,
+// so the test settles each identity RPC in exactly the chosen order.
+const identityControl = (id, behavior = {}) => {
+  const state = { gated: false, gates: [] };
+  const refs = {
+    [id]: {
+      current: () => ({ labels: state.gated ? null : {}, pendingPermissions: [] }),
+      refresh: () => { const gate = deferred(); state.gates.push(gate); return gate.promise; },
+      ...behavior,
+    },
+  };
+  return { state, refs };
+};
+const identitySnapshot = { agent: { labels: {}, background: false } };
+
+test('turn epoch ①: a late canceled turn.after cannot kill the new turn watch or its stall alert', async () => {
+  const { state, refs } = identityControl('main-1');
+  const h = harness({ settings: readySettings(), refs });
+  try {
+    // The old turn is watched in order.
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't-old' });
+    await flush();
+    assert.equal(h.subscriptions.filter((s) => s.id === 'main-1' && s.active).length, 1);
+    // interrupt replacement: canceled(old) and started(new) are dispatched concurrently
+    // and both identity refreshes are in flight with no ordering guarantee.
+    state.gated = true;
+    const oldCanceled = h.hooks.get('agent.turn.after')(
+      { agent: agent('main-1'), turnId: 't-old', outcome: { kind: 'canceled', reason: 'interrupt' } },
+      h.context,
+    );
+    const newBefore = h.hooks.get('agent.turn.before')({ agent: agent('main-1'), turnId: 't-new' }, h.context);
+    await flush();
+    assert.equal(state.gates.length, 2);
+    assert.equal(h.subscriptions.filter((s) => s.active).length, 1); // both continuations still waiting
+    // The NEW turn's identity RPC lands first and establishes its watch.
+    state.gates[1].resolve(identitySnapshot);
+    await newBefore;
+    await flush();
+    assert.equal(h.subscriptions.filter((s) => s.id === 'main-1' && s.active).length, 1);
+    // The OLD canceled RPC lands late: it must not stop the new watch nor mark the agent ended.
+    state.gates[0].resolve(identitySnapshot);
+    await oldCanceled;
+    await flush();
+    assert.equal(h.subscriptions.filter((s) => s.id === 'main-1' && s.active).length, 1);
+    // The new turn's stall observation must still deliver.
+    h.advance(21 * MINUTE);
+    await h.tick();
+    assert.equal(h.sendCalls.length, 1);
+    assert.equal(h.sendCalls[0].data.kind, 'stalled');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('turn epoch ②: a stale turn.before landing after its own canceled turn.after creates no zombie watch', async () => {
+  const { state, refs } = identityControl('main-1');
+  state.gated = true;
+  const h = harness({ settings: readySettings(), refs });
+  try {
+    // turn.before is issued first, but its identity RPC is still in flight when the
+    // turn is canceled; turn.after is issued later and its RPC lands first.
+    const before = h.hooks.get('agent.turn.before')({ agent: agent('main-1'), turnId: 't-old' }, h.context);
+    const canceled = h.hooks.get('agent.turn.after')(
+      { agent: agent('main-1'), turnId: 't-old', outcome: { kind: 'canceled', reason: 'user' } },
+      h.context,
+    );
+    await flush();
+    assert.equal(state.gates.length, 2);
+    state.gates[1].resolve(identitySnapshot);
+    await canceled;
+    await flush();
+    assert.equal(h.subscriptions.length, 0);
+    // The earlier-issued turn.before lands last: the turn already ended, so it must
+    // neither delete endedAgents nor start a zombie watch.
+    state.gates[0].resolve(identitySnapshot);
+    await before;
+    await flush();
+    assert.equal(h.subscriptions.length, 0);
+    h.advance(21 * MINUTE);
+    await h.tick();
+    assert.equal(h.sendCalls.length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('turn epoch ③: a late close.after cannot kill the watch of a reopened turn', async () => {
+  const { state, refs } = identityControl('main-1');
+  state.gated = true;
+  const h = harness({ settings: readySettings(), refs });
+  try {
+    const close = h.hooks.get('agent.close.after')({ agent: agent('main-1') }, h.context);
+    const reopen = h.hooks.get('agent.turn.before')({ agent: agent('main-1'), turnId: 't-new' }, h.context);
+    await flush();
+    assert.equal(state.gates.length, 2);
+    // The reopened turn's identity RPC lands first.
+    state.gates[1].resolve(identitySnapshot);
+    await reopen;
+    await flush();
+    assert.equal(h.subscriptions.filter((s) => s.id === 'main-1' && s.active).length, 1);
+    // The close RPC lands late: it must not end/stop/turnKey-delete the new turn's state.
+    state.gates[0].resolve(identitySnapshot);
+    await close;
+    await flush();
+    assert.equal(h.subscriptions.filter((s) => s.id === 'main-1' && s.active).length, 1);
+    h.advance(21 * MINUTE);
+    await h.tick();
+    assert.equal(h.sendCalls.length, 1);
+    assert.equal(h.sendCalls[0].data.kind, 'stalled');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('turn epoch ④: a late completed turn.after still notifies without killing the new turn watch', async () => {
+  const { state, refs } = identityControl('main-1', {
+    refetch: async () => ({ entries: [{ turnId: 't-old', item: { type: 'assistant_message', text: '旧回合的回复' } }] }),
+  });
+  const h = harness({ settings: readySettings(), refs });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't-old' });
+    await flush();
+    state.gated = true;
+    const oldCompleted = h.hooks.get('agent.turn.after')(
+      { agent: agent('main-1'), turnId: 't-old', outcome: { kind: 'completed' } },
+      h.context,
+    );
+    const newBefore = h.hooks.get('agent.turn.before')({ agent: agent('main-1'), turnId: 't-new' }, h.context);
+    await flush();
+    assert.equal(state.gates.length, 2);
+    state.gates[1].resolve(identitySnapshot);
+    await newBefore;
+    await flush();
+    assert.equal(h.subscriptions.filter((s) => s.id === 'main-1' && s.active).length, 1);
+    state.gates[0].resolve(identitySnapshot);
+    await oldCompleted;
+    await flush();
+    // The OLD turn's completion alert is still delivered with its turnId-filtered preview...
+    assert.equal(h.sendCalls.length, 1);
+    assert.equal(h.sendCalls[0].data.kind, 'finished');
+    assert.ok(h.sendCalls[0].body.includes('旧回合的回复'));
+    // ...but the NEW turn's watch and endedAgents stay untouched.
+    assert.equal(h.subscriptions.filter((s) => s.id === 'main-1' && s.active).length, 1);
+    h.advance(21 * MINUTE);
+    await h.tick();
+    assert.equal(h.sendCalls.length, 2);
+    assert.equal(h.sendCalls[1].data.kind, 'stalled');
+  } finally {
+    h.cleanup();
+  }
+});
+
+for (const [name, payload] of [
+  ['agent.permission.before', { agent: agent('main-1'), request: { id: 'perm-old', kind: 'tool', name: 'Bash' } }],
+  ['agent.permission.after', { agent: agent('main-1'), requestId: 'perm-old', resolution: { behavior: 'allow' } }],
+]) {
+  test(`turn epoch ⑤: a stale ${name} landing across the turn boundary creates no zombie watch`, async () => {
+    const { state, refs } = identityControl('main-1');
+    state.gated = true;
+    const h = harness({ settings: readySettings(), refs });
+    try {
+      // The permission hook is issued before any turn event (epoch 0 captured) and
+      // lands after the turn already started and ended (epoch 2).
+      const stale = h.hooks.get(name)(payload, h.context);
+      const before = h.hooks.get('agent.turn.before')({ agent: agent('main-1'), turnId: 't1' }, h.context);
+      const canceled = h.hooks.get('agent.turn.after')(
+        { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'canceled', reason: 'user' } },
+        h.context,
+      );
+      await flush();
+      assert.equal(state.gates.length, 3);
+      state.gates[1].resolve(identitySnapshot);
+      await before;
+      state.gates[2].resolve(identitySnapshot);
+      await canceled;
+      await flush();
+      assert.equal(h.subscriptions.filter((s) => s.active).length, 0);
+      state.gates[0].resolve(identitySnapshot);
+      await stale;
+      await flush();
+      // Subscription records persist after unsubscribe; only a LIVE watch is a zombie.
+      assert.equal(h.subscriptions.filter((s) => s.active).length, 0);
+      h.advance(21 * MINUTE);
+      await h.tick();
+      assert.equal(h.sendCalls.length, 0);
+    } finally {
+      h.cleanup();
+    }
+  });
+}
+
+test('turn epoch control: in-order canceled then started keeps the new watch and stall alert', async () => {
+  const h = harness({ settings: readySettings() });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't-old' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't-old', outcome: { kind: 'canceled', reason: 'interrupt' } });
+    assert.equal(h.subscriptions.filter((s) => s.active).length, 0);
+    assert.equal(h.sendCalls.length, 0);
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't-new' });
+    assert.equal(h.subscriptions.filter((s) => s.id === 'main-1' && s.active).length, 1);
+    h.advance(21 * MINUTE);
+    await h.tick();
+    assert.equal(h.sendCalls.length, 1);
+    assert.equal(h.sendCalls[0].data.kind, 'stalled');
+  } finally {
+    h.cleanup();
+  }
+});
+
+// A4-F1 rework (main-control approved derivation rule): the notification dedup key is derived at
+// the synchronous hook entry from the turn.after event's own turnId (the host's turn identity,
+// lifecycle.d.ts:164-168), falling back to the last started turnId for null terminals (matching
+// the daemon's own attribution, agent-manager.js:228-236), then to an instance-unique untracked
+// key (prefer over-push to swallowing). Reading turnKeys after the identity await let one turn's
+// completion steal another turn's dedup key (plugin handled set + host 60s dedup), swallowing the
+// other turn's notification. All interleavings below are driven by manual deferreds, never sleeps.
+
+test('turn key ①: completion landing before its turn.before continuation keeps its own dedup key', async () => {
+  const { state, refs } = identityControl('main-1');
+  const h = harness({ settings: readySettings(), refs });
+  try {
+    // Turn t1 completes in order and owns its notification key.
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 1);
+    // Turn t2: turn.before's identity RPC is still in flight (its watch/turnKeys not yet written)
+    // when t2's own completion RPC lands first.
+    state.gated = true;
+    const before = h.hooks.get('agent.turn.before')({ agent: agent('main-1'), turnId: 't2' }, h.context);
+    const completed = h.hooks.get('agent.turn.after')({ agent: agent('main-1'), turnId: 't2', outcome: { kind: 'completed' } }, h.context);
+    await flush();
+    assert.equal(state.gates.length, 2);
+    state.gates[1].resolve(identitySnapshot);
+    await completed;
+    await flush();
+    // t2's completion must be delivered with its OWN key, not deduped against t1's.
+    assert.equal(h.sendCalls.length, 2);
+    assert.equal(h.sendCalls[1].data.kind, 'finished');
+    assert.notEqual(h.sendCalls[1].key, h.sendCalls[0].key);
+    state.gates[0].resolve(identitySnapshot);
+    await before;
+    await flush();
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('turn key ②: a late completion must not steal the new turn dedup key', async () => {
+  const { state, refs } = identityControl('main-1');
+  const h = harness({ settings: readySettings(), refs });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await flush();
+    state.gated = true;
+    const lateCompleted = h.hooks.get('agent.turn.after')({ agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } }, h.context);
+    const newBefore = h.hooks.get('agent.turn.before')({ agent: agent('main-1'), turnId: 't2' }, h.context);
+    await flush();
+    assert.equal(state.gates.length, 2);
+    // The new turn lands first and owns the watch/turnKeys.
+    state.gates[1].resolve(identitySnapshot);
+    await newBefore;
+    await flush();
+    // The old completion lands late: delivered, but under t1's identity, never t2's key.
+    state.gates[0].resolve(identitySnapshot);
+    await lateCompleted;
+    await flush();
+    assert.equal(h.sendCalls.length, 1);
+    // The new turn's own completion must still be delivered afterwards.
+    state.gated = false;
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't2', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 2);
+    assert.equal(h.sendCalls[1].data.kind, 'finished');
+    assert.notEqual(h.sendCalls[1].key, h.sendCalls[0].key);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('turn key ③: a null terminal after the same turn completed is deduped to one push', async () => {
+  const h = harness({ settings: readySettings() });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 1);
+    // A late duplicate terminal carrying no turnId attributes to the last started turn (t1),
+    // so it is correctly deduped instead of pushing twice.
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: null, outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 1);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('turn key ④: two distinct turns each deliver their own completion', async () => {
+  const h = harness({ settings: readySettings() });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't2' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't2', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 2);
+    assert.notEqual(h.sendCalls[0].key, h.sendCalls[1].key);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('turn key ⑤: a first-event null terminal pushes once and never collides with later turns', async () => {
+  const h = harness({ settings: readySettings() });
+  try {
+    // No turn.before ever landed: the untracked fallback must still deliver exactly once.
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: null, outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 1);
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 2);
+    assert.notEqual(h.sendCalls[0].key, h.sendCalls[1].key);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('turn key ⑥: two untracked null terminals prefer over-push to swallowing', async () => {
+  const h = harness({ settings: readySettings() });
+  try {
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: null, outcome: { kind: 'completed' } });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: null, outcome: { kind: 'completed' } });
+    // Distinct untracked events get instance-unique keys (epoch differs); neither is swallowed.
+    assert.equal(h.sendCalls.length, 2);
+    assert.notEqual(h.sendCalls[0].key, h.sendCalls[1].key);
+  } finally {
+    h.cleanup();
+  }
+});

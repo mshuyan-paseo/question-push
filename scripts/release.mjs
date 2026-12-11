@@ -132,6 +132,20 @@ function requireCleanDev() {
   }
 }
 
+// Pre-release import-boundary gate (COMMON-R6 §1). Runs the same static check as
+// `npm run build:check` so an undeclared package import or a client-reachable
+// Node builtin runtime import cannot be released. Skipped for minimal fixtures
+// that ship no boundary script (e.g. the release selftest).
+function requireImportBoundary() {
+  const script = resolve(cwd, 'scripts', 'check-import-boundary.mjs');
+  if (!existsSync(script)) return;
+  const result = spawnSync(process.execPath, [script], { cwd, encoding: 'utf8', windowsHide: true });
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw new Error('Import boundary check failed:\n' + (result.stdout || '') + (result.stderr || ''));
+  }
+}
+
 function publishLocalRefs(base, commit, tagRef, tagObject) {
   // Apply only the checked fast-forward. The branch and tag then move in one ref transaction.
   requireCleanDev();
@@ -160,6 +174,7 @@ function release(input) {
   if (process.env.GIT_INDEX_FILE) throw new Error('Unset GIT_INDEX_FILE before releasing');
   cwd = git(['rev-parse', '--show-toplevel']);
   requireCleanDev();
+  requireImportBoundary();
   const base = git(['rev-parse', 'HEAD']);
   const { version, current, edits } = prepareMetadata(base, input);
   const tag = 'v' + version;
