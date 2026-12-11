@@ -967,9 +967,12 @@ test('stop during the turn-end delegation check logs nothing and delivers nothin
       h.context,
     );
     // The check reads finish-subscriptions.json from the real fs before listing; flush until the
-    // gated list call is observed (bounded condition wait, not a fixed sleep).
+    // gated list call is observed (bounded condition wait, not a fixed sleep). The budget is
+    // generous because the real fs read competes with the parallel gate-test processes under
+    // `node --test`; a tight budget made this wait flaky under full-suite load (phase 2). The
+    // assertion below is unchanged: the gated list call must still be reached.
     const delegationListed = () => listCalls.some((o) => o?.filter?.includeArchived === true);
-    for (let i = 0; i < 200 && !delegationListed(); i += 1) await flush();
+    for (let i = 0; i < 2000 && !delegationListed(); i += 1) await flush();
     assert.ok(delegationListed(), 'the delegation check must reach its gated list call');
     const before = { logs: h.logs.length, refetch: h.refetchCalls.length, lists: listCalls.length };
     h.dispose();

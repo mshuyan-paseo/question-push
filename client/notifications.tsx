@@ -15,11 +15,15 @@ export function NotificationSettings({ theme }: PluginSurfaceProps) {
   const muted = theme.colors.foregroundMuted;
   if (settings.status === 'loading') return <Text style={{ color }}>正在读取通知设置…</Text>;
   if (settings.status !== 'ready') return (
-    <View style={{ gap: 16 }}>
-      <Text style={{ color }}>暂时无法读取通知设置，当前保存的设置会保留。</Text>
-      <SettingsAction label="重新读取" actionLabel="重试" onPress={() => { void settings.reload(); }} />
-      {settings.status === 'invalid' && <SettingsAction label="恢复默认设置" hint="会替换无法读取的设置" actionLabel="恢复默认" onPress={() => { void settings.reset(); }} />}
-    </View>
+    // U2 (COMMON-R6 §3.1): settings rows are full rows, never inline controls inside a View.
+    // The retry/reset actions keep their labels, hints and reload/reset semantics in the card body.
+    <SettingsSection title="通知设置">
+      <SettingsCard>
+        <Text style={{ color }}>暂时无法读取通知设置，当前保存的设置会保留。</Text>
+        <SettingsAction label="重新读取" actionLabel="重试" onPress={() => { void settings.reload(); }} />
+        {settings.status === 'invalid' && <SettingsAction label="恢复默认设置" hint="会替换无法读取的设置" actionLabel="恢复默认" onPress={() => { void settings.reset(); }} />}
+      </SettingsCard>
+    </SettingsSection>
   );
   const values = settings.values;
   const disabled = settings.saving || !values.enabled;
@@ -44,7 +48,11 @@ export function NotificationSettings({ theme }: PluginSurfaceProps) {
         <Text style={{ color: muted }}>提问与权限审批由 Paseo 原生通知覆盖，本插件不再重复推送。请在手机端“设置 → 通知”中：保持“事件”下的“智能体需要权限”与终端提醒（“终端等待输入”“终端命令完成”）开启；关闭“智能体已完成”与“智能体出错”，避免与本插件的摘要重复；保持“插件”下的“插件通知”开启。英文界面对应 Agent needs permission、Terminal needs input、Terminal finished、Agent finished、Agent errored、Plugin notifications。</Text>
       </SettingsCard></SettingsSection>
       <Text style={{ color: muted }}>这些开关只控制本插件的增强推送，Paseo 自身的原生通知不受它们控制。</Text>
-      <SettingsAction label="恢复默认设置" hint="启用支持的通知类型，无进展时间恢复为20分钟" actionLabel="恢复默认" onPress={() => { void settings.reset(); }} disabled={settings.saving} />
+      {/* U2: the reset action is a full settings row; it lives in its own card body, keeping the
+          original hint, reset semantics and saving-disabled guard. */}
+      <SettingsCard>
+        <SettingsAction label="恢复默认设置" hint="启用支持的通知类型，无进展时间恢复为20分钟" actionLabel="恢复默认" onPress={() => { void settings.reset(); }} disabled={settings.saving} />
+      </SettingsCard>
     </View>
   );
 }

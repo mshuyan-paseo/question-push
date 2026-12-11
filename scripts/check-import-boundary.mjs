@@ -1,29 +1,36 @@
-import ts from 'typescript';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isBuiltin } from 'node:module';
+import ts from 'typescript';
 
 /**
- * Static import-boundary gate (COMMON-R6 §1, aligned with Paseo 0.20.3
- * plugins/compiler-build.js:168-175,324-333).
+ * Static import-boundary gate (AST edition, COMMON-R6 §1 reference implementation).
  *
- * Paseo's real install build rejects imports of packages that are not declared
- * in the plugin's package.json — including `import type` from a transitive
- * dependency such as `@getpaseo/client` — and rejects Node builtin runtime
- * imports reachable from the client entry. A dev node_modules happens to
- * contain transitive packages, so `tsc --noEmit` alone does not catch either
- * violation; the real install does. This gate walks the TypeScript AST (never
- * regex over source text, so TSX/JSX apostrophes and comment text cannot
- * produce false positives) from both runtime entries and asserts every
- * imported package is declared or host-exempt.
+ * Paseo's real install build (plugins/compiler-build.js) rejects imports of packages that are not
+ * declared in the plugin's package.json — including `import type` from a transitive dependency such
+ * as `@getpaseo/client` — and rejects Node builtin runtime imports reachable from the client entry.
+ * A dev node_modules happens to contain transitive packages, so a plain `tsc --noEmit` does not
+ * catch these violations; the real install does.
+ *
+ * This gate parses every source file reachable from the plugin entries with the TypeScript AST
+ * (never regex over source text, so TSX apostrophes / comments / string literals cannot produce
+ * false positives) and asserts:
+ *   1. Client-reachable files must not import Node builtins at runtime (`node:*` / isBuiltin);
+ *      type-only imports are allowed. Server-reachable files may use builtins freely.
+ *   2. Every imported package name must be declared in package.json (dependencies /
+ *      devDependencies / peerDependencies / optionalDependencies), except the host externals:
+ *      always exempt: @getpaseo/plugin, zod, react, react-native, @tanstack/react-query, @types/node;
+ *      type-only exempt: @getpaseo/protocol. `@getpaseo/client` is NOT exempt.
+ *
+ * The script is self-contained and only depends on DEFAULT_ROOT (the repository root derived from
+ * its own location), so other plugin repositories can reuse it verbatim.
  */
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_ROOT = resolve(dirname(SCRIPT_PATH), '..');
 
-/** Host externals the install build always provides (runtime and type-only). */
-const ALWAYS_EXEMPT = new Set([
+const ALWAYS_EXEMPT_PACKAGES = new Set([
   '@getpaseo/plugin',
   'zod',
   'react',
@@ -31,128 +38,121 @@ const ALWAYS_EXEMPT = new Set([
   '@tanstack/react-query',
   '@types/node',
 ]);
-/** Exempt only when the import is type-only. */
-const TYPE_ONLY_EXEMPT = new Set(['@getpaseo/protocol']);
-/** `@getpaseo/client` is deliberately NOT exempt: it must always be declared. */
+const TYPE_ONLY_EXEMPT_PACKAGES = new Set(['@getpaseo/protocol']);
 
 function packageName(specifier) {
   const segments = specifier.split('/');
   return specifier.startsWith('@') ? segments.slice(0, 2).join('/') : segments[0];
 }
 
-function scriptKindOf(file) {
-  const ext = extname(file).toLowerCase();
-  if (ext === '.tsx') return ts.ScriptKind.TSX;
-  if (ext === '.jsx') return ts.ScriptKind.JSX;
-  if (ext === '.js' || ext === '.mjs' || ext === '.cjs') return ts.ScriptKind.JS;
+function scriptKindFor(filePath) {
+  if (filePath.endsWith('.tsx')) return ts.ScriptKind.TSX;
+  if (filePath.endsWith('.jsx')) return ts.ScriptKind.JSX;
+  if (/\.[cm]?js$/.test(filePath)) return ts.ScriptKind.JS;
   return ts.ScriptKind.TS;
 }
 
 /**
- * Collect every import / re-export / dynamic import / import-type specifier
- * with its type-only flag, straight from the syntax tree.
+ * Extracts every import/re-export specifier with its type-only flag via the TypeScript AST.
+ * Covers: import declarations (clause-level and per-specifier `type` modifiers), export
+ * declarations, dynamic import("...") / require("...") calls, and import type nodes
+ * (`typeof import("...")` / `import("...").Type`).
  */
-function collectImports(file, src) {
-  const source = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true, scriptKindOf(file));
-  const found = [];
-  const add = (specifier, isTypeOnly) => {
-    if (typeof specifier === 'string' && specifier) found.push({ specifier, isTypeOnly });
+function collectImports(filePath, src) {
+  const sourceFile = ts.createSourceFile(filePath, src, ts.ScriptTarget.Latest, true, scriptKindFor(filePath));
+  const imports = [];
+  const lineOf = (node) => sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
+  const push = (specifier, isTypeOnly, node) => {
+    imports.push({ specifier, isTypeOnly, line: lineOf(node) });
   };
   const visit = (node) => {
-    if (ts.isImportDeclaration(node)) {
-      if (ts.isStringLiteral(node.moduleSpecifier)) {
-        let isTypeOnly = Boolean(node.importClause?.isTypeOnly);
-        const clause = node.importClause;
-        // `import { type A, type B } from "x"` carries no runtime binding either.
-        if (!isTypeOnly && clause && !clause.name && clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
-          const elements = clause.namedBindings.elements;
-          if (elements.length > 0 && elements.every((element) => element.isTypeOnly)) isTypeOnly = true;
-        }
-        add(node.moduleSpecifier.text, isTypeOnly);
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+      const clause = node.importClause;
+      let isTypeOnly = Boolean(clause?.isTypeOnly);
+      if (!isTypeOnly && clause && !clause.name && clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+        const elements = clause.namedBindings.elements;
+        isTypeOnly = elements.length > 0 && elements.every((element) => element.isTypeOnly);
       }
-    } else if (ts.isExportDeclaration(node)) {
-      if (node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
-        add(node.moduleSpecifier.text, Boolean(node.isTypeOnly));
-      }
-    } else if (ts.isCallExpression(node)) {
-      const isDynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
-      const isRequire = ts.isIdentifier(node.expression) && node.expression.text === 'require';
-      if ((isDynamicImport || isRequire) && node.arguments.length >= 1 && ts.isStringLiteral(node.arguments[0])) {
-        add(node.arguments[0].text, false);
-      }
+      push(node.moduleSpecifier.text, isTypeOnly, node);
+    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+      push(node.moduleSpecifier.text, Boolean(node.isTypeOnly), node);
+    } else if (
+      ts.isCallExpression(node) &&
+      node.arguments.length === 1 &&
+      ts.isStringLiteral(node.arguments[0]) &&
+      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+        (ts.isIdentifier(node.expression) && node.expression.text === 'require'))
+    ) {
+      push(node.arguments[0].text, false, node);
     } else if (ts.isImportTypeNode(node)) {
       const argument = node.argument;
-      const literal = ts.isLiteralTypeNode(argument) ? argument.literal : argument;
-      if (ts.isStringLiteral(literal)) add(literal.text, true);
+      if (ts.isLiteralTypeNode(argument) && ts.isStringLiteral(argument.literal)) {
+        push(argument.literal.text, true, node);
+      }
     }
     ts.forEachChild(node, visit);
   };
-  visit(source);
-  return found;
+  visit(sourceFile);
+  return imports;
 }
 
-/** Resolve a relative specifier the way the plugin bundler does. */
-function resolveRelative(specifier, fromFile) {
+/** Resolves a relative specifier to a local source file, following TypeScript ESM conventions. */
+function resolveLocalImport(specifier, fromFile) {
   const base = resolve(dirname(fromFile), specifier);
-  const candidates = [];
   const ext = extname(base);
-  // TypeScript ESM style: `./x.js` points at `./x.ts` / `./x.tsx`.
-  if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
+  const candidates = [];
+  if (ext === '.js' || ext === '.mjs') {
     const stem = base.slice(0, -ext.length);
-    candidates.push(`${stem}.ts`, `${stem}.tsx`, `${stem}.mts`, `${stem}.cts`);
+    candidates.push(`${stem}.ts`, `${stem}.tsx`, base);
+  } else if (ext) {
+    candidates.push(base);
+  } else {
+    candidates.push(
+      base,
+      `${base}.ts`,
+      `${base}.tsx`,
+      `${base}.js`,
+      `${base}.mjs`,
+      join(base, 'index.ts'),
+      join(base, 'index.tsx'),
+    );
   }
-  candidates.push(base, `${base}.ts`, `${base}.tsx`, `${base}.js`, `${base}.mjs`, join(base, 'index.ts'), join(base, 'index.tsx'));
   for (const candidate of candidates) {
-    if (/\.[cm]?[jt]sx?$/.test(candidate) && existsSync(candidate)) return candidate;
+    if (existsSync(candidate) && statSync(candidate).isFile()) return candidate;
   }
   return null;
 }
 
-function scanEntry(entry, side, declared, violations) {
-  const scanned = new Set();
-  const queue = [entry];
-  while (queue.length) {
+function isSourceFile(filePath) {
+  return /\.[cm]?[jt]sx?$/.test(filePath);
+}
+
+/** BFS over local relative imports starting from the given entry files. */
+function reachableFiles(entries) {
+  const visited = new Set();
+  const queue = [...entries];
+  const importsByFile = new Map();
+  while (queue.length > 0) {
     const file = resolve(queue.shift());
-    if (scanned.has(file)) continue;
-    scanned.add(file);
-    if (!/\.[cm]?[jt]sx?$/.test(file)) continue;
+    if (visited.has(file)) continue;
+    visited.add(file);
+    if (!isSourceFile(file)) continue;
     let src;
     try {
       src = readFileSync(file, 'utf8');
     } catch {
       continue;
     }
-    for (const { specifier, isTypeOnly } of collectImports(file, src)) {
-      if (specifier.startsWith('.') || specifier.startsWith('/')) {
-        const dependency = resolveRelative(specifier, file);
+    const imports = collectImports(file, src);
+    importsByFile.set(file, imports);
+    for (const record of imports) {
+      if (record.specifier.startsWith('.') || record.specifier.startsWith('/')) {
+        const dependency = resolveLocalImport(record.specifier, file);
         if (dependency) queue.push(dependency);
-        continue;
-      }
-      if (specifier.startsWith('node:') || isBuiltin(specifier)) {
-        if (side === 'client' && !isTypeOnly) {
-          violations.push({
-            file,
-            specifier,
-            package: specifier,
-            reason: 'client-reachable file imports a Node builtin at runtime (only the server bundle may)',
-          });
-        }
-        continue;
-      }
-      const name = packageName(specifier);
-      if (ALWAYS_EXEMPT.has(name)) continue;
-      if (TYPE_ONLY_EXEMPT.has(name) && isTypeOnly) continue;
-      if (!declared.has(name)) {
-        violations.push({
-          file,
-          specifier,
-          package: name,
-          reason: `package "${name}" is not declared in package.json (dependencies/devDependencies/peerDependencies/optionalDependencies)`,
-        });
       }
     }
   }
-  return scanned;
+  return { visited, importsByFile };
 }
 
 export function checkImportBoundary(root = DEFAULT_ROOT) {
@@ -163,53 +163,81 @@ export function checkImportBoundary(root = DEFAULT_ROOT) {
     ...Object.keys(pkg.peerDependencies ?? {}),
     ...Object.keys(pkg.optionalDependencies ?? {}),
   ]);
-  const entries = ['index.server.ts', 'index.server.tsx', 'index.client.ts', 'index.client.tsx']
+  const serverEntries = ['index.server.ts', 'index.server.tsx']
     .map((file) => join(root, file))
     .filter((file) => existsSync(file));
+  const clientEntries = ['index.client.ts', 'index.client.tsx']
+    .map((file) => join(root, file))
+    .filter((file) => existsSync(file));
+
+  const serverGraph = reachableFiles(serverEntries);
+  const clientGraph = reachableFiles(clientEntries);
   const violations = [];
-  const seen = new Set();
-  const dedup = (list) => {
-    for (const violation of list) {
-      const key = `${violation.file}\0${violation.specifier}\0${violation.reason}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        violations.push(violation);
-      }
+
+  const allFiles = new Set([...serverGraph.visited, ...clientGraph.visited]);
+  for (const file of [...allFiles].sort()) {
+    if (!isSourceFile(file)) continue;
+    const serverImports = serverGraph.importsByFile.get(file) ?? [];
+    const clientImports = clientGraph.importsByFile.get(file) ?? [];
+    const clientReachable = clientGraph.visited.has(file);
+    // A file reachable from both entries is judged by the stricter client rules; dedupe records
+    // by specifier+line so shared files are not reported twice.
+    const records = new Map();
+    for (const record of [...serverImports, ...clientImports]) {
+      records.set(`${record.specifier}:${record.line}:${record.isTypeOnly}`, record);
     }
-  };
-  const scannedServer = new Set();
-  const scannedClient = new Set();
-  for (const entry of entries.filter((file) => /index\.server\.[cm]?tsx?$/.test(file))) {
-    const sideViolations = [];
-    for (const file of scanEntry(entry, 'server', declared, sideViolations)) scannedServer.add(file);
-    dedup(sideViolations);
+    for (const record of records.values()) {
+      const { specifier, isTypeOnly, line } = record;
+      const isNodeBuiltin = specifier.startsWith('node:') || isBuiltin(specifier);
+      if (isNodeBuiltin) {
+        if (clientReachable && !isTypeOnly) {
+          violations.push({
+            file,
+            line,
+            specifier,
+            package: specifier,
+            reason: 'client-reachable runtime import of a Node builtin is rejected by the Paseo client bundle boundary (type-only imports are allowed)',
+          });
+        }
+        continue;
+      }
+      if (specifier.startsWith('.') || specifier.startsWith('/')) continue;
+      const name = packageName(specifier);
+      if (ALWAYS_EXEMPT_PACKAGES.has(name)) continue;
+      if (TYPE_ONLY_EXEMPT_PACKAGES.has(name) && isTypeOnly) continue;
+      if (declared.has(name)) continue;
+      violations.push({
+        file,
+        line,
+        specifier,
+        package: name,
+        reason: TYPE_ONLY_EXEMPT_PACKAGES.has(name)
+          ? `package "${name}" is only host-exempt for type-only imports; this runtime import must be declared in package.json`
+          : `package "${name}" is not declared in package.json (dependencies/devDependencies/peerDependencies/optionalDependencies) and is not a host external`,
+      });
+    }
   }
-  for (const entry of entries.filter((file) => /index\.client\.[cm]?tsx?$/.test(file))) {
-    const sideViolations = [];
-    for (const file of scanEntry(entry, 'client', declared, sideViolations)) scannedClient.add(file);
-    dedup(sideViolations);
-  }
+
   return {
     declared: [...declared],
-    entries,
-    scannedServer: [...scannedServer],
-    scannedClient: [...scannedClient],
+    entries: [...serverEntries, ...clientEntries],
+    scannedServer: [...serverGraph.visited].filter(isSourceFile).sort(),
+    scannedClient: [...clientGraph.visited].filter(isSourceFile).sort(),
     violations,
   };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === SCRIPT_PATH) {
   const result = checkImportBoundary();
-  if (result.violations.length) {
-    console.error('Import boundary check FAILED: imports reachable from the plugin entries violate the Paseo install-build boundary.');
-    console.error('Every imported package (including `import type`) must be declared in package.json or be a host external;');
-    console.error('client-reachable files must not import Node builtins at runtime.');
-    for (const violation of result.violations) {
-      console.error(`  ${violation.file}: imports "${violation.specifier}" — ${violation.reason}`);
+  if (result.violations.length > 0) {
+    console.error('Import boundary check FAILED: imports reachable from plugin entries violate the Paseo bundle boundary.');
+    for (const v of result.violations) {
+      console.error(`  ${v.file}:${v.line}: imports "${v.specifier}" — ${v.reason}`);
     }
     process.exitCode = 1;
   } else {
-    const total = new Set([...result.scannedServer, ...result.scannedClient]).size;
-    console.log(`Import boundary check passed: ${total} source files scanned (server entry: ${result.scannedServer.length}, client entry: ${result.scannedClient.length}); 0 violations.`);
+    console.log(
+      `Import boundary check passed: ${result.scannedServer.length} server-reachable + ${result.scannedClient.length} client-reachable source files; all imports respect the Paseo boundary.`,
+    );
   }
 }

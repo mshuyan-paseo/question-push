@@ -30,7 +30,11 @@ function fixture(t, options = {}) {
   git('config', 'user.email', 'release-test@example.invalid');
   git('config', 'core.autocrlf', 'false');
   git('config', 'core.hooksPath', join(cwd, '.git', 'hooks'));
-  write('package.json', { name: 'test-plugin', ...(options.noVersion ? {} : { version: '0.2.3' }) });
+  write('package.json', {
+    name: 'test-plugin',
+    ...(options.noVersion ? {} : { version: '0.2.3' }),
+    ...(options.scripts ? { scripts: options.scripts } : {}),
+  });
   if (!options.noLock) {
     write('package-lock.json', {
       name: 'test-plugin', version: '0.2.3', lockfileVersion: 3,
@@ -142,4 +146,27 @@ test('rolls back metadata and leaves both refs unchanged if Git rejects publishi
   unchanged();
   assert.equal(read('package.json').version, '0.2.3');
   assert.equal(read('package-lock.json').packages[''].version, '0.2.3');
+});
+
+// COMMON-R6 §4.1: the release gate runs `npm run build:check` (canonical import-boundary +
+// UI-contract gates); a failing check must abort the release before any ref or metadata moves.
+test('blocks release when build:check fails and leaves worktree, HEAD and tags untouched', (t) => {
+  const { read, run, unchanged } = fixture(t, {
+    scripts: { 'build:check': 'node -e "process.exit(1)"' },
+  });
+  const result = run('patch');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /build:check failed/);
+  unchanged();
+  assert.equal(read('package.json').version, '0.2.3');
+});
+
+test('completes release when the build:check script passes', (t) => {
+  const { read, run, git } = fixture(t, {
+    scripts: { 'build:check': 'node -e "process.exit(0)"' },
+  });
+  const result = run('patch');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(read('package.json').version, '0.2.4');
+  assert.equal(git('tag', '--list'), 'v0.2.4');
 });

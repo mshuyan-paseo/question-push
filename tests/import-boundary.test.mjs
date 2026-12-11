@@ -1,156 +1,194 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import test from 'node:test';
 import { checkImportBoundary } from '../scripts/check-import-boundary.mjs';
 
-const ROOT = fileURLToPath(new URL('..', import.meta.url));
+/**
+ * COMMON-R6 §1.3.4 unit coverage for the canonical AST import-boundary gate
+ * (dsh-orchestrator@acd8102 reference implementation, reused verbatim per §4.1;
+ * only the real-source assertions in ① are adapted to this repository).
+ * Required scenarios: ① real plugin source passes; ② TSX apostrophes / comment / string pseudo
+ * imports produce no false positives; ③ undeclared `import type` from @getpaseo/client is caught;
+ * ④ runtime `import fs from "node:fs"` reachable from the client entry is caught.
+ */
 
-// Fixtures live in the OS temp directory and are removed afterwards; nothing is
-// ever written inside the repository.
-function fixture(t, files, pkg = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'import-boundary-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'fixture-plugin', version: '0.0.0', ...pkg }, null, 2));
+async function makeFixture(t, files) {
+  const dir = await mkdtemp(join(tmpdir(), 'question-push-import-boundary-'));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
   for (const [name, content] of Object.entries(files)) {
-    const path = join(dir, name);
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, content);
+    const target = join(dir, name);
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, content, 'utf8');
   }
   return dir;
 }
 
-test('① the real plugin source passes with zero violations from both entries', () => {
-  const result = checkImportBoundary(ROOT);
+function fixturePackage(dependencies = {}) {
+  return JSON.stringify({ name: 'fixture-plugin', version: '0.0.0', dependencies });
+}
+
+test('import-boundary: ① real question-push source passes with zero violations', () => {
+  const result = checkImportBoundary();
   assert.deepEqual(result.violations, []);
-  assert.ok(result.scannedServer.length > 0, 'server entry must reach source files');
-  assert.ok(result.scannedClient.length > 0, 'client entry must reach source files');
-  assert.ok(result.entries.length >= 1);
+  assert.ok(result.scannedServer.length > 0, 'server entry graph must be scanned');
+  assert.ok(result.scannedClient.length > 0, 'client entry graph must be scanned');
+  assert.ok(result.entries.some((entry) => entry.endsWith('index.server.ts')));
+  assert.ok(result.entries.some((entry) => entry.endsWith('index.client.tsx')));
+  assert.ok(result.declared.includes('@getpaseo/plugin'), 'declared list comes from package.json');
 });
 
-test('② TSX apostrophes and comment/string pseudo-imports produce no false positives', (t) => {
-  const dir = fixture(t, {
+test('import-boundary: ② TSX apostrophes, comments and string pseudo-imports never false-positive', async (t) => {
+  const dir = await makeFixture(t, {
+    'package.json': fixturePackage(),
     'index.client.tsx': [
-      "// import fake from 'commented-out';",
-      "/* import alsoFake from 'block-comment'; */",
-      "import { useEffect } from 'react';",
-      'const message = "it\'s fine";',
-      "const template = `don't import 'fake-template' here`;",
-      'const quoted = \'from "fake-string"\';',
+      'import { Text, View } from "react-native";',
+      '// import fs from "node:fs";',
+      '/* import evil from "evil-pkg"; */',
+      'const tricky = "it\'s fine — require(\'undeclared-pkg\') and import \'fake-pkg\'";',
+      "const tpl = `don't import \"nope-pkg\" here`;",
       'export default function Fixture() {',
-      '  useEffect(() => {}, []);',
-      '  return <View>{message}{template}{quoted}</View>;',
+      '  return (',
+      '    <View>',
+      '      <Text>don\'t panic; import "still-not-real" from text</Text>',
+      '      <Text>{tricky}{tpl}</Text>',
+      '    </View>',
+      '  );',
       '}',
+      '',
     ].join('\n'),
-  }, { devDependencies: { react: '19.1.0' } });
+    'index.server.ts': 'import fs from "node:fs";\nexport const x = fs;\n',
+  });
   const result = checkImportBoundary(dir);
   assert.deepEqual(result.violations, []);
-  assert.ok(result.scannedClient.some((file) => file.endsWith('index.client.tsx')));
 });
 
-test('③ an undeclared @getpaseo/client type import is rejected; declaring it passes', (t) => {
-  const source = "import type { AgentRef } from '@getpaseo/client';\nexport default function contribute() { return null as unknown as AgentRef; }\n";
-  const undeclared = fixture(t, { 'index.client.ts': source });
-  const result = checkImportBoundary(undeclared);
+test('import-boundary: ③ undeclared import type from @getpaseo/client is caught; declaring it passes', async (t) => {
+  const source = 'import type { PaseoApi } from "@getpaseo/client";\nexport type Api = PaseoApi;\n';
+  const undeclaredDir = await makeFixture(t, {
+    'package.json': fixturePackage(),
+    'index.client.tsx': source,
+  });
+  const result = checkImportBoundary(undeclaredDir);
   assert.equal(result.violations.length, 1);
-  assert.equal(result.violations[0].package, '@getpaseo/client');
-  assert.equal(result.violations[0].specifier, '@getpaseo/client');
-  assert.match(result.violations[0].reason, /not declared/);
-  const declared = fixture(t, { 'index.client.ts': source }, { devDependencies: { '@getpaseo/client': '0.20.3' } });
-  assert.deepEqual(checkImportBoundary(declared).violations, []);
+  const violation = result.violations[0];
+  assert.equal(violation.package, '@getpaseo/client');
+  assert.equal(violation.specifier, '@getpaseo/client');
+  assert.ok(violation.file.endsWith('index.client.tsx'));
+  assert.equal(violation.line, 1);
+  assert.match(violation.reason, /not declared/);
+
+  const declaredDir = await makeFixture(t, {
+    'package.json': fixturePackage({ '@getpaseo/client': '0.20.3' }),
+    'index.client.tsx': source,
+  });
+  assert.deepEqual(checkImportBoundary(declaredDir).violations, []);
 });
 
-test('④ a runtime node:fs import reachable from the client entry is rejected', (t) => {
-  const files = {
-    'index.client.ts': "import { helper } from './helper.ts';\nexport default function contribute() { return helper; }\n",
-    'helper.ts': "import fs from 'node:fs';\nexport const helper = fs;\n",
-  };
-  const clientSide = fixture(t, files);
-  const result = checkImportBoundary(clientSide);
+test('import-boundary: ④ runtime node:fs reachable from the client entry is caught; type-only and server usage pass', async (t) => {
+  const dir = await makeFixture(t, {
+    'package.json': fixturePackage(),
+    'index.client.tsx': 'import { helper } from "./helper";\nexport default helper;\n',
+    'helper.ts': 'import fs from "node:fs";\nexport const helper = () => fs;\n',
+    'index.server.ts': 'import { readFile } from "node:fs/promises";\nexport const read = readFile;\n',
+  });
+  const result = checkImportBoundary(dir);
   assert.equal(result.violations.length, 1);
-  assert.equal(result.violations[0].specifier, 'node:fs');
-  assert.match(result.violations[0].reason, /client/);
+  const violation = result.violations[0];
+  assert.ok(violation.file.endsWith('helper.ts'), 'violation must point at the transitively reachable file');
+  assert.equal(violation.specifier, 'node:fs');
+  assert.match(violation.reason, /client-reachable runtime import/);
+
+  const typeOnlyDir = await makeFixture(t, {
+    'package.json': fixturePackage(),
+    'index.client.tsx': 'import type { Stats } from "node:fs";\nexport type S = Stats;\n',
+    'index.server.ts': 'import fs from "node:fs";\nexport const x = fs;\n',
+  });
+  assert.deepEqual(checkImportBoundary(typeOnlyDir).violations, []);
+});
+
+test('import-boundary: per-specifier type modifiers and export declarations are classified correctly', async (t) => {
+  const dir = await makeFixture(t, {
+    'package.json': fixturePackage(),
+    'index.client.tsx': [
+      'import { type ReactNode, useState } from "react";',
+      'export { helper } from "./helper";',
+      'export type { Thing } from "./types";',
+      'export const value = useState;',
+      '',
+    ].join('\n'),
+    'helper.ts': 'import { createRequire } from "node:module";\nexport const helper = createRequire;\n',
+    'types.ts': 'export interface Thing { a: string }\n',
+  });
+  const result = checkImportBoundary(dir);
+  // react is host-exempt even at runtime; the transitive runtime node:module import must fail.
+  assert.equal(result.violations.length, 1);
+  assert.equal(result.violations[0].specifier, 'node:module');
   assert.ok(result.violations[0].file.endsWith('helper.ts'));
 
-  // The same file reachable only from the server entry is allowed.
-  const serverSide = fixture(t, {
-    'index.server.ts': files['index.client.ts'],
-    'helper.ts': files['helper.ts'],
+  const allTypeDir = await makeFixture(t, {
+    'package.json': fixturePackage(),
+    'index.client.tsx': 'import { type A, type B } from "@getpaseo/protocol";\nexport type X = A | B;\n',
   });
-  assert.deepEqual(checkImportBoundary(serverSide).violations, []);
-
-  // A type-only builtin import on the client is allowed.
-  const typeOnly = fixture(t, {
-    'index.client.ts': "import type { Stats } from 'node:fs';\nexport default function contribute() { return null as unknown as Stats; }\n",
-  });
-  assert.deepEqual(checkImportBoundary(typeOnly).violations, []);
+  assert.deepEqual(checkImportBoundary(allTypeDir).violations, [], 'all-type named clauses make the import type-only');
 });
 
-test('@getpaseo/protocol is exempt only for type-only imports', (t) => {
-  const typeOnly = fixture(t, {
-    'index.server.ts': "import type { AgentInfo } from '@getpaseo/protocol';\nexport default function contribute() { return null as unknown as AgentInfo; }\n",
+test('import-boundary: @getpaseo/protocol is exempt only for type-only imports', async (t) => {
+  const typeDir = await makeFixture(t, {
+    'package.json': fixturePackage(),
+    'index.client.tsx': 'import type { Foo } from "@getpaseo/protocol";\nexport type X = Foo;\n',
   });
-  assert.deepEqual(checkImportBoundary(typeOnly).violations, []);
-  const runtime = fixture(t, {
-    'index.server.ts': "import { describeAgent } from '@getpaseo/protocol';\nexport default function contribute() { return describeAgent; }\n",
+  assert.deepEqual(checkImportBoundary(typeDir).violations, []);
+
+  const runtimeDir = await makeFixture(t, {
+    'package.json': fixturePackage(),
+    'index.server.ts': 'import { foo } from "@getpaseo/protocol";\nexport const x = foo;\n',
   });
-  const result = checkImportBoundary(runtime);
+  const result = checkImportBoundary(runtimeDir);
   assert.equal(result.violations.length, 1);
   assert.equal(result.violations[0].package, '@getpaseo/protocol');
+  assert.match(result.violations[0].reason, /type-only/);
 });
 
-test('all-type-only named bindings count as type-only; mixed bindings do not', (t) => {
-  const allType = fixture(t, {
-    'index.server.ts': "import { type Foo, type Bar } from '@getpaseo/protocol';\nexport default function contribute() { return null as unknown as Foo | Bar; }\n",
-  });
-  assert.deepEqual(checkImportBoundary(allType).violations, []);
-  const mixed = fixture(t, {
-    'index.server.ts': "import { type Foo, Bar } from '@getpaseo/protocol';\nexport default function contribute() { return Bar as unknown as Foo; }\n",
-  });
-  assert.equal(checkImportBoundary(mixed).violations.length, 1);
-});
-
-test('dynamic import(), require(), re-exports and import-type nodes are all checked', (t) => {
-  const dir = fixture(t, {
+test('import-boundary: undeclared packages via export-from, dynamic import, require and import-type nodes are caught', async (t) => {
+  const dir = await makeFixture(t, {
+    'package.json': fixturePackage(),
     'index.server.ts': [
-      "export { thing } from 'undeclared-reexport';",
-      "export type { T } from '@getpaseo/protocol';",
-      "type Lazy = import('undeclared-import-type').T;",
-      "export default async function contribute() {",
-      "  const dynamic = await import('undeclared-dynamic');",
-      "  const required = require('undeclared-require');",
-      '  return { dynamic, required };',
-      '}',
+      'export { parse } from "yaml";',
+      'export const lazy = () => import("left-pad");',
+      'const req = require("some-cjs-pkg");',
+      'export type T = typeof import("type-fest").JsonObject;',
+      'export const r = req;',
+      '',
     ].join('\n'),
   });
   const result = checkImportBoundary(dir);
-  const packages = result.violations.map((violation) => violation.package).sort();
-  assert.deepEqual(packages, ['undeclared-dynamic', 'undeclared-import-type', 'undeclared-reexport', 'undeclared-require']);
+  const packages = result.violations.map((v) => v.package).sort();
+  assert.deepEqual(packages, ['left-pad', 'some-cjs-pkg', 'type-fest', 'yaml']);
+  for (const violation of result.violations) {
+    assert.ok(violation.line >= 1 && violation.line <= 5);
+  }
 });
 
-test('a .js specifier maps to the .ts source for reachability', (t) => {
-  const dir = fixture(t, {
-    'index.client.ts': "import { helper } from './helper.js';\nexport default function contribute() { return helper; }\n",
-    'helper.ts': "import path from 'node:path';\nexport const helper = path;\n",
+test('import-boundary: undeclared runtime package on the server side is caught; host externals stay exempt', async (t) => {
+  const dir = await makeFixture(t, {
+    'package.json': fixturePackage(),
+    'index.server.ts': 'import { stringify } from "yaml";\nexport const x = stringify;\n',
+    'index.client.tsx': [
+      'import { useRpc } from "@getpaseo/plugin/client";',
+      'import { SettingsRow } from "@getpaseo/plugin/client/ui";',
+      'import { z } from "zod";',
+      'import { useQuery } from "@tanstack/react-query";',
+      'import { View } from "react-native";',
+      'export const x = [useRpc, SettingsRow, z, useQuery, View];',
+      '',
+    ].join('\n'),
   });
   const result = checkImportBoundary(dir);
   assert.equal(result.violations.length, 1);
-  assert.equal(result.violations[0].specifier, 'node:path');
-});
-
-test('host externals stay exempt without a package.json declaration', (t) => {
-  const dir = fixture(t, {
-    'index.client.tsx': [
-      "import { useState } from 'react';",
-      "import { View } from 'react-native';",
-      "import { useQuery } from '@tanstack/react-query';",
-      "import { z } from 'zod';",
-      "import { useRpc } from '@getpaseo/plugin/client';",
-      "import { SidebarRow } from '@getpaseo/plugin/client/ui';",
-      'export default function Fixture() { return <View>{String(useState(0)[0])}{z.string().parse("x")}{String(useQuery)}{String(useRpc)}{String(SidebarRow)}</View>; }',
-    ].join('\n'),
-  });
-  assert.deepEqual(checkImportBoundary(dir).violations, []);
+  assert.equal(result.violations[0].package, 'yaml');
+  assert.ok(result.violations[0].file.endsWith('index.server.ts'));
 });
