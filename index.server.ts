@@ -95,6 +95,9 @@ export default function contribute(server: PluginServerContext) {
     } finally { state.polling = false; }
   };
   const watch = (input: NotifyAgent, context: PluginHookContext) => {
+    // Stop is final at the resource-acquisition point: every current and future caller is guarded,
+    // so a continuation that lands after stop never subscribes or writes the watched maps.
+    if (stopped) return;
     const cached = context.paseo.agents.ref(input.id).current();
     const agent: NotifyAgent = {
       ...input,
@@ -136,11 +139,13 @@ export default function contribute(server: PluginServerContext) {
       }
     }).catch(() => { initialized = false; });
   };
+  // Every hook re-checks stopped after its identity await: a refresh that lands after stop must
+  // not write changed/endedAgents/tracker state or acquire any resource.
   const hookRemovers = [
-    server.addHook('agent.turn.before', async (event, context) => { const agent = await resolveIdentity(event.agent, context); if (!isMainAgent(agent)) return; changed(agent.id); endedAgents.delete(agent.id); bootstrap(context); watch(agent, context); }),
+    server.addHook('agent.turn.before', async (event, context) => { const agent = await resolveIdentity(event.agent, context); if (stopped || !isMainAgent(agent)) return; changed(agent.id); endedAgents.delete(agent.id); bootstrap(context); watch(agent, context); }),
     server.addHook('agent.permission.before', async (event, context) => {
       const agent = await resolveIdentity(event.agent, context);
-      if (!isMainAgent(agent)) return;
+      if (stopped || !isMainAgent(agent)) return;
       changed(agent.id);
       bootstrap(context);
       if (!tracker.has(agent.id)) watch(agent, context);
@@ -149,15 +154,15 @@ export default function contribute(server: PluginServerContext) {
     }),
     server.addHook('agent.permission.after', async (event, context) => {
       const agent = await resolveIdentity(event.agent, context);
-      if (!isMainAgent(agent)) return;
+      if (stopped || !isMainAgent(agent)) return;
       changed(agent.id);
       if (!tracker.has(agent.id) && !endedAgents.has(agent.id)) watch(agent, context);
       tracker.resume(agent.id, event.requestId, Date.now());
     }),
-    server.addHook('agent.close.after', async (event, context) => { const agent = await resolveIdentity(event.agent, context); if (!isMainAgent(agent)) return; changed(agent.id); endedAgents.add(agent.id); stopWatching(agent.id); turnKeys.delete(agent.id); }),
+    server.addHook('agent.close.after', async (event, context) => { const agent = await resolveIdentity(event.agent, context); if (stopped || !isMainAgent(agent)) return; changed(agent.id); endedAgents.add(agent.id); stopWatching(agent.id); turnKeys.delete(agent.id); }),
     server.addHook('agent.turn.after', async (event, context) => {
       const agent = await resolveIdentity(event.agent, context);
-      if (!isMainAgent(agent)) return;
+      if (stopped || !isMainAgent(agent)) return;
       changed(agent.id);
       endedAgents.add(agent.id);
       bootstrap(context);

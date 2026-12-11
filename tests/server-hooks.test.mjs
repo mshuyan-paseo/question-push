@@ -22,6 +22,19 @@ const MINUTE = 60000;
 const readySettings = () => ({ status: 'ready', revision: 'r1', values: { ...DEFAULT_PREFERENCES } });
 const emptyPage = { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
 
+// Manually settled promises and a microtask flush let stop/refresh interleavings be enumerated
+// deterministically instead of racing wall-clock timers.
+const deferred = () => {
+  let resolve; let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+};
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+// A main agent whose synchronous snapshot has no labels forces resolveIdentity to await refresh().
+const cacheMissRefs = (id, gate) => ({
+  [id]: { current: () => ({ labels: null, pendingPermissions: [] }), refresh: () => gate.promise },
+});
+
 // Mirrors the daemon's real discovery contract (fetch_agents_request): archived and background
 // agents are hidden unless the request explicitly asks for them via filter.includeArchived /
 // filter.includeBackground (or top-level includeBackground). A stub that always returns them
@@ -696,6 +709,138 @@ test('cleanup releases hooks, subscriptions and the timer; nothing delivers afte
     // A late hook invocation or observation tick after stop must not deliver anything.
     await turnAfter({ agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } }, h.context);
     await h.tick();
+    assert.equal(h.sendCalls.length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+// S1-D1 (C3): a hook continuation whose identity refresh lands after plugin stop must not create
+// a timeline subscription, write plugin state or touch any host resource. Stop is final: the
+// guard belongs at the resource-acquisition point (watch) and after every hook's identity await.
+
+test('control: an identity refresh that lands before stop establishes one subscription removed by stop', async () => {
+  const gate = deferred();
+  const h = harness({ settings: readySettings(), refs: cacheMissRefs('main-1', gate) });
+  try {
+    const pending = h.hooks.get('agent.turn.before')({ agent: agent('main-1'), turnId: 't1' }, h.context);
+    await flush();
+    assert.equal(h.subscriptions.length, 0); // the hook is still waiting on the refresh
+    gate.resolve({ agent: { labels: {}, background: false } });
+    await pending;
+    await flush();
+    assert.equal(h.subscriptions.filter((s) => s.id === 'main-1' && s.active).length, 1);
+    h.dispose();
+    assert.equal(h.subscriptions.filter((s) => s.active).length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+for (const [name, payload] of [
+  ['agent.turn.before', { agent: agent('main-1'), turnId: 't1' }],
+  ['agent.permission.before', { agent: agent('main-1'), request: { id: 'perm-1', kind: 'tool', name: 'Bash' } }],
+  ['agent.permission.after', { agent: agent('main-1'), requestId: 'perm-1', resolution: { behavior: 'allow' } }],
+]) {
+  test(`a late identity refresh after stop creates no subscription (${name})`, async () => {
+    const gate = deferred();
+    const h = harness({ settings: readySettings(), refs: cacheMissRefs('main-1', gate) });
+    try {
+      const handler = h.hooks.get(name);
+      const pending = handler(payload, h.context);
+      await flush();
+      assert.equal(h.subscriptions.length, 0); // still waiting on the refresh
+      h.dispose();
+      gate.resolve({ agent: { labels: {}, background: false } });
+      await pending;
+      await flush();
+      // Invariants: no subscription is ever created after stop, the late continuation performs
+      // no host read, and nothing is delivered.
+      assert.equal(h.subscriptions.length, 0);
+      assert.equal(h.refetchCalls.length, 0);
+      assert.equal(h.sendCalls.length, 0);
+    } finally {
+      h.cleanup();
+    }
+  });
+}
+
+test('a late identity refresh failure after stop creates no subscription', async () => {
+  const gate = deferred();
+  const h = harness({ settings: readySettings(), refs: cacheMissRefs('main-1', gate) });
+  try {
+    const pending = h.hooks.get('agent.turn.before')({ agent: agent('main-1'), turnId: 't1' }, h.context);
+    await flush();
+    h.dispose();
+    // resolveIdentity fails open on a rejected refresh; the stopped continuation must still discard.
+    gate.reject(new Error('daemon offline'));
+    await pending;
+    await flush();
+    assert.equal(h.subscriptions.length, 0);
+    assert.equal(h.refetchCalls.length, 0);
+    assert.equal(h.sendCalls.length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('two hook continuations waiting on the same in-flight refresh both discard after stop', async () => {
+  const gate = deferred();
+  const h = harness({ settings: readySettings(), refs: cacheMissRefs('main-1', gate) });
+  try {
+    const handler = h.hooks.get('agent.turn.before');
+    const first = handler({ agent: agent('main-1'), turnId: 't1' }, h.context);
+    const second = handler({ agent: agent('main-1'), turnId: 't2' }, h.context);
+    await flush();
+    assert.equal(h.subscriptions.length, 0);
+    h.dispose();
+    gate.resolve({ agent: { labels: {}, background: false } });
+    await Promise.all([first, second]);
+    await flush();
+    // Neither waiter may subscribe, and no replacement may leave a live subscription behind.
+    assert.equal(h.subscriptions.length, 0);
+    assert.equal(h.subscriptions.filter((s) => s.active).length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('stop removes every existing subscription and a late refresh adds none', async () => {
+  const gate = deferred();
+  const h = harness({ settings: readySettings(), refs: cacheMissRefs('main-2', gate) });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    assert.equal(h.subscriptions.filter((s) => s.id === 'main-1' && s.active).length, 1);
+    const pending = h.hooks.get('agent.turn.before')({ agent: agent('main-2'), turnId: 't1' }, h.context);
+    await flush();
+    h.dispose();
+    assert.equal(h.subscriptions.filter((s) => s.active).length, 0); // the existing subscription is removed
+    gate.resolve({ agent: { labels: {}, background: false } });
+    await pending;
+    await flush();
+    assert.equal(h.subscriptions.length, 1); // only the pre-stop subscription ever existed
+    assert.equal(h.subscriptions.filter((s) => s.active).length, 0);
+    assert.equal(h.sendCalls.length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a turn-end continuation whose identity refresh lands after stop performs no host read and delivers nothing', async () => {
+  const gate = deferred();
+  const h = harness({ settings: readySettings(), refs: cacheMissRefs('main-1', gate) });
+  try {
+    const pending = h.hooks.get('agent.turn.after')(
+      { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } },
+      h.context,
+    );
+    await flush();
+    h.dispose();
+    gate.resolve({ agent: { labels: {}, background: false } });
+    await pending;
+    await flush();
+    assert.equal(h.refetchCalls.length, 0);
+    assert.equal(h.subscriptions.length, 0);
     assert.equal(h.sendCalls.length, 0);
   } finally {
     h.cleanup();
