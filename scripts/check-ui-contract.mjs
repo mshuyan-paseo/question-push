@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
 /**
- * Static host-settings UI layout contract gate (COMMON-R6 §3 reference implementation).
+ * Static host-settings UI layout contract gate (COMMON-R6 §3 reference implementation, revision 2: U5).
  *
  * The Paseo host settings components are FULL setting rows, not inline controls:
  *   - SettingsRow / SettingsSwitch / SettingsSelect / SettingsInput / SettingsAction render a
@@ -23,6 +23,15 @@ import ts from 'typescript';
  *       Switch with an accessibilityLabel.
  *   U3: row components' `label` must not be an empty / whitespace-only string literal.
  *   U4: SettingsCard must not nest inside another SettingsCard at any JSX depth.
+ *   U5: SettingsCard draws a divider only between its DIRECT children — the host maps
+ *       React Children.toArray(children), which flattens arrays but NOT Fragments or custom
+ *       components (Paseo packages/app/src/components/settings/index.tsx, v0.20.3). So:
+ *       (a) a Fragment reaching a SettingsCard child slot (directly, via conditionals or a .map
+ *           callback) must not carry two or more elements;
+ *       (b) a custom component's root return must not be a Fragment carrying two or more elements
+ *           that include a row component — at the call site it is ONE card child, so its rows
+ *           render without dividers. Return a single row, render a whole SettingsCard, or inline
+ *           the rows at the call site (one conditional per row, or a keyed array).
  *
  * Parsing uses the TypeScript AST (ScriptKind per extension), never regex over source text.
  * The script is self-contained and only depends on DEFAULT_ROOT (the repository root derived from
@@ -34,6 +43,7 @@ const DEFAULT_ROOT = resolve(dirname(SCRIPT_PATH), '..');
 
 const ROW_COMPONENTS = new Set(['SettingsRow', 'SettingsSwitch', 'SettingsSelect', 'SettingsInput', 'SettingsAction']);
 const ROW_CONTAINERS = new Set(['SettingsCard', 'SettingsSection']);
+const CARD_DIVIDER_NOTE = 'the host SettingsCard draws dividers only between its direct children (Children.toArray flattens arrays, not Fragments or components)';
 
 function scriptKindFor(filePath) {
   if (filePath.endsWith('.tsx')) return ts.ScriptKind.TSX;
@@ -153,6 +163,91 @@ function literalAttributeValue(attribute) {
   return undefined;
 }
 
+function isFragmentNode(node) {
+  return ts.isJsxFragment(node) || (ts.isJsxElement(node) && jsxTagName(node) === 'Fragment');
+}
+
+/** Expressions a function returns as its render output (nested functions excluded). */
+function returnedExpressions(fn) {
+  if (!fn || !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn) || ts.isFunctionDeclaration(fn))) return [];
+  if (!fn.body) return [];
+  if (!ts.isBlock(fn.body)) return [fn.body];
+  const out = [];
+  const walk = (node) => {
+    if (ts.isReturnStatement(node)) {
+      if (node.expression) out.push(node.expression);
+      return;
+    }
+    if (ts.isFunctionLike(node)) return;
+    ts.forEachChild(node, walk);
+  };
+  ts.forEachChild(fn.body, walk);
+  return out;
+}
+
+/**
+ * Runtime children produced by one JSX child slot, transparent through JSX expressions,
+ * parentheses, conditionals, logical operators, array literals and .map callbacks (arrays are
+ * flattened by Children.toArray; `many` marks units repeated by .map).
+ */
+function slotUnits(node, many = false, out = []) {
+  if (!node || ts.isJsxText(node)) return out;
+  if (ts.isJsxExpression(node) || ts.isParenthesizedExpression(node)) return slotUnits(node.expression, many, out);
+  if (ts.isConditionalExpression(node)) {
+    slotUnits(node.whenTrue, many, out);
+    slotUnits(node.whenFalse, many, out);
+    return out;
+  }
+  if (ts.isBinaryExpression(node)) {
+    const op = node.operatorToken.kind;
+    if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken) slotUnits(node.left, many, out);
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken) {
+      slotUnits(node.right, many, out);
+    }
+    return out;
+  }
+  if (ts.isArrayLiteralExpression(node)) {
+    for (const element of node.elements) slotUnits(element, many, out);
+    return out;
+  }
+  if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'map') {
+    for (const expression of returnedExpressions(node.arguments[0])) slotUnits(expression, true, out);
+    return out;
+  }
+  if (ts.isJsxFragment(node) || ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node)) out.push({ node, many });
+  return out;
+}
+
+/** Elements a Fragment renders, expanding nested Fragments; `.map` units count as two or more. */
+function fragmentElements(fragment, out = []) {
+  for (const child of fragment.children ?? []) {
+    for (const unit of slotUnits(child)) {
+      if (isFragmentNode(unit.node)) {
+        const before = out.length;
+        fragmentElements(unit.node, out);
+        if (unit.many) for (let i = before, end = out.length; i < end; i += 1) out[i] = { ...out[i], many: true };
+      } else {
+        out.push(unit);
+      }
+    }
+  }
+  return out;
+}
+
+const renderedCount = (elements) => elements.reduce((sum, element) => sum + (element.many ? 2 : 1), 0);
+
+/** Capitalized function components: `function Name()`, `const Name = () =>`, `const Name = memo(() =>)`. */
+function componentFunction(node) {
+  if (ts.isFunctionDeclaration(node) && node.name && /^[A-Z]/.test(node.name.text)) return { name: node.name.text, fn: node };
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && /^[A-Z]/.test(node.name.text) && node.initializer) {
+    let init = node.initializer;
+    while (ts.isParenthesizedExpression(init)) init = init.expression;
+    if (ts.isCallExpression(init) && init.arguments.length > 0) init = init.arguments[0];
+    if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) return { name: node.name.text, fn: init };
+  }
+  return null;
+}
+
 function checkFile(file, src, violations) {
   const sourceFile = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true, scriptKindFor(file));
   const lineOf = (node) => sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
@@ -205,6 +300,17 @@ function checkFile(file, src, violations) {
       }
     }
 
+    if (tag === 'SettingsCard' && ts.isJsxElement(node)) {
+      for (const child of node.children) {
+        for (const unit of slotUnits(child)) {
+          if (!isFragmentNode(unit.node)) continue;
+          if (renderedCount(fragmentElements(unit.node)) >= 2) {
+            report('U5', unit.node, `A Fragment in a SettingsCard child slot renders several elements inside ONE divider container; ${CARD_DIVIDER_NOTE}. Make every row a direct card child (one conditional per row, or a keyed array).`);
+          }
+        }
+      }
+    }
+
     if (tag === 'SettingsCard') {
       for (const ancestor of ancestors) {
         if (isJsxElementNode(ancestor) && jsxTagName(ancestor) === 'SettingsCard') {
@@ -215,10 +321,24 @@ function checkFile(file, src, violations) {
     }
   };
 
+  const checkComponent = (component) => {
+    for (const expression of returnedExpressions(component.fn)) {
+      for (const unit of slotUnits(expression)) {
+        if (!isFragmentNode(unit.node)) continue;
+        const elements = fragmentElements(unit.node);
+        if (renderedCount(elements) >= 2 && elements.some((element) => ROW_COMPONENTS.has(jsxTagName(element.node) ?? ''))) {
+          report('U5', unit.node, `${component.name} returns several elements including settings rows in a Fragment; inside a SettingsCard <${component.name}/> is ONE child, so ${CARD_DIVIDER_NOTE}. Return a single row, render a whole SettingsCard, or inline the rows at the call site.`);
+        }
+      }
+    }
+  };
+
   const visit = (node) => {
     if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node)) {
       checkJsxElement(node);
     }
+    const component = componentFunction(node);
+    if (component) checkComponent(component);
     ancestors.push(node);
     ts.forEachChild(node, visit);
     ancestors.pop();
@@ -245,12 +365,12 @@ export function checkUiContract(root = DEFAULT_ROOT) {
 if (process.argv[1] && resolve(process.argv[1]) === SCRIPT_PATH) {
   const result = checkUiContract();
   if (result.violations.length > 0) {
-    console.error('UI contract check FAILED: host settings layout rules U1-U4 violated.');
+    console.error('UI contract check FAILED: host settings layout rules U1-U5 violated.');
     for (const v of result.violations) {
       console.error(`  ${v.file}:${v.line}: [${v.rule}] ${v.message}`);
     }
     process.exitCode = 1;
   } else {
-    console.log(`UI contract check passed: ${result.scanned.length} client-reachable source files; U1-U4 clean.`);
+    console.log(`UI contract check passed: ${result.scanned.length} client-reachable source files; U1-U5 clean.`);
   }
 }

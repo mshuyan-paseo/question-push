@@ -6,13 +6,16 @@ import test from 'node:test';
 import { checkUiContract } from '../scripts/check-ui-contract.mjs';
 
 /**
- * COMMON-R6 §3.2.4 unit coverage for the canonical host-settings UI layout contract gate
- * (dsh-orchestrator@acd8102 reference implementation, reused verbatim per §4.1; only the
- * real-source assertions in ① are adapted to this repository).
- * Required scenarios: ① real plugin source is clean; ② one violating fixture per rule U1-U4 is
- * caught with the exact line; ③ compliant compositions (SettingsCard > Fragment > conditional
- * SettingsSwitch, .map(() => SettingsRow), custom component root-returning SettingsAction,
- * SidebarRow trailing) produce no false positives.
+ * COMMON-R6 §3.2.4 + §5.4 unit coverage for the canonical host-settings UI layout contract gate
+ * (standard v2, canonical-gates-v2.sha256; reused verbatim per §5.3, only the real-source
+ * assertions in ① are adapted to this repository).
+ * Required scenarios: ① real plugin source is U1-U5 clean; ② one violating fixture per rule
+ * U1-U5 is caught with the exact line; ③ compliant compositions produce no false positives.
+ * §5.4: the old "custom component returns <>{items.map(...)}</>" example is REVOKED (the host
+ * SettingsCard wraps each direct child in ONE divider container and Children.toArray does not
+ * expand Fragments or see inside custom components); compliant forms are .map directly in the
+ * card, one conditional per row, keyed arrays, a component root-returning a single row, and a
+ * component root-returning a whole SettingsCard.
  */
 
 async function makeFixture(t, files) {
@@ -35,7 +38,7 @@ function lineOf(source, marker) {
   return index + 1;
 }
 
-test('ui-contract: ① real question-push client source is U1-U4 clean', () => {
+test('ui-contract: ① real question-push client source is U1-U5 clean', () => {
   const result = checkUiContract();
   assert.deepEqual(result.violations, []);
   assert.ok(result.scanned.length >= 3, 'client entry graph must include the settings screen');
@@ -148,22 +151,99 @@ test('ui-contract: ② U4 — nested SettingsCard is caught at any JSX depth', a
   assert.equal(result.violations[0].line, innerCardLine);
 });
 
-test('ui-contract: ③ compliant compositions produce no false positives', async (t) => {
+test('ui-contract: ② U5a — a multi-row Fragment in a card child slot is caught with its exact line', async (t) => {
+  const source = [
+    'import { SettingsCard, SettingsRow } from "@getpaseo/plugin/client/ui";',
+    'export default function Fixture({ cond }) {',
+    '  return (',
+    '    <SettingsCard>',
+    '      {cond && <><SettingsRow label="a" /><SettingsRow label="b" /></>}',
+    '    </SettingsCard>',
+    '  );',
+    '}',
+    '',
+  ].join('\n');
+  const dir = await makeFixture(t, { 'index.client.tsx': source });
+  const result = checkUiContract(dir);
+  assert.equal(result.violations.length, 1);
+  const violation = result.violations[0];
+  assert.equal(violation.rule, 'U5');
+  assert.equal(violation.line, lineOf(source, '<><SettingsRow'));
+  assert.ok(violation.file.endsWith('index.client.tsx'));
+});
+
+test('ui-contract: ② U5a — a .map callback returning a two-row Fragment is caught with its exact line', async (t) => {
   const source = [
     'import { Fragment } from "react";',
-    'import { Text } from "react-native";',
+    'import { SettingsCard, SettingsRow } from "@getpaseo/plugin/client/ui";',
+    'export default function Fixture({ items }) {',
+    '  return (',
+    '    <SettingsCard>',
+    '      {items.map((item) => <Fragment key={item}><SettingsRow label="a" /><SettingsRow label="b" /></Fragment>)}',
+    '    </SettingsCard>',
+    '  );',
+    '}',
+    '',
+  ].join('\n');
+  const dir = await makeFixture(t, { 'index.client.tsx': source });
+  const result = checkUiContract(dir);
+  assert.equal(result.violations.length, 1);
+  const violation = result.violations[0];
+  assert.equal(violation.rule, 'U5');
+  assert.equal(violation.line, lineOf(source, '<Fragment key={item}>'));
+  assert.ok(violation.file.endsWith('index.client.tsx'));
+});
+
+test('ui-contract: ② U5b — a component root-returning a two-row Fragment is caught with its exact line', async (t) => {
+  const source = [
+    'import { SettingsRow } from "@getpaseo/plugin/client/ui";',
+    'function MultiRows() {',
+    '  return <><SettingsRow label="a" /><SettingsRow label="b" /></>;',
+    '}',
+    'export default MultiRows;',
+    '',
+  ].join('\n');
+  const dir = await makeFixture(t, { 'index.client.tsx': source });
+  const result = checkUiContract(dir);
+  assert.equal(result.violations.length, 1);
+  const violation = result.violations[0];
+  assert.equal(violation.rule, 'U5');
+  assert.equal(violation.line, lineOf(source, 'return <><SettingsRow'));
+  assert.ok(violation.file.endsWith('index.client.tsx'));
+});
+
+test('ui-contract: ② U5b — a concise-arrow component returning <>{items.map(...)}</> is caught with its exact line', async (t) => {
+  const source = [
+    'import { SettingsRow } from "@getpaseo/plugin/client/ui";',
+    'const CondRows = ({ items }) => <>{items.map((item) => <SettingsRow key={item} label={item} />)}</>;',
+    'export default CondRows;',
+    '',
+  ].join('\n');
+  const dir = await makeFixture(t, { 'index.client.tsx': source });
+  const result = checkUiContract(dir);
+  assert.equal(result.violations.length, 1);
+  const violation = result.violations[0];
+  assert.equal(violation.rule, 'U5');
+  assert.equal(violation.line, lineOf(source, '=> <>{items.map'));
+  assert.ok(violation.file.endsWith('index.client.tsx'));
+});
+
+test('ui-contract: ③ compliant compositions produce no false positives (§5.4 forms)', async (t) => {
+  const source = [
+    'import { Fragment } from "react";',
     'import { Icon, SettingsAction, SettingsCard, SettingsRow, SettingsSection, SettingsSwitch, SidebarRow } from "@getpaseo/plugin/client/ui";',
     'function CustomAction() {',
     '  return <SettingsAction label="root action" actionLabel="go" onPress={() => {}} />;',
     '}',
-    'function ConditionalRows({ items }) {',
+    'function WholeCard() {',
     '  return (',
-    '    <>',
-    '      {items.map((item) => <SettingsRow key={item} label={item} />)}',
-    '    </>',
+    '    <SettingsCard>',
+    '      <SettingsRow label="card row a" />',
+    '      <SettingsRow label="card row b" />',
+    '    </SettingsCard>',
     '  );',
     '}',
-    'export default function Fixture({ cond }) {',
+    'export default function Fixture({ cond, items }) {',
     '  return (',
     '    <SettingsSection title="t">',
     '      <SettingsCard>',
@@ -171,9 +251,13 @@ test('ui-contract: ③ compliant compositions produce no false positives', async
     '          {cond && <SettingsSwitch label="x" value={cond} onValueChange={() => {}} />}',
     '        </Fragment>',
     '        {cond ? <SettingsRow label="yes" /> : <SettingsRow label="no" />}',
+    '        {cond && <SettingsRow label="per-row a" />}',
+    '        {cond && <SettingsRow label="per-row b" />}',
+    '        {cond && [<SettingsRow key="a" label="arr a" />, <SettingsRow key="b" label="arr b" />]}',
+    '        {items.map((item) => <SettingsRow key={item} label={item} />)}',
     '        <CustomAction />',
-    '        <ConditionalRows items={["a", "b"]} />',
     '      </SettingsCard>',
+    '      <WholeCard />',
     '      <SidebarRow icon="Plus" trailing={<Icon name="ChevronRight" />} onPress={() => {}} />',
     '    </SettingsSection>',
     '  );',
