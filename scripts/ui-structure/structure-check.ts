@@ -22,6 +22,7 @@
  *   checkStructure(tree, opts)      — collect violations + stats from renderer.toJSON()
  *   assertCleanStructure(tree, opts)— throw a formatted error on any violation
  *   structureStats(tree, opts)      — stats only
+ *   unmountStructure(renderer)      — unmount inside act() (no spurious act warning)
  */
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import type { ReactElement } from "react";
@@ -185,4 +186,16 @@ export function assertCleanStructure(tree: JsonNode | Array<JsonNode | string> |
 /** Stats only (cards/slots/rows/sections/zeroRowSlots). */
 export function structureStats(tree: JsonNode | Array<JsonNode | string> | string | null, opts: CheckOptions = {}) {
   return checkStructure(tree, opts).stats;
+}
+
+/**
+ * Unmount inside act() (v3-r2 supplement). A bare renderer.unmount() emits
+ * "An update to Root inside a test was not wrapped in act(...)" — harmless, but it
+ * drowns out meaningful act warnings. Scenario tests MUST use this instead of
+ * renderer.unmount(). Assertion semantics are unchanged.
+ */
+export async function unmountStructure(renderer: ReactTestRenderer): Promise<void> {
+  await act(async () => {
+    renderer.unmount();
+  });
 }

@@ -102,6 +102,20 @@ export const ProviderIcon = "ProviderIcon";
 export const Loading = "Loading";
 export const Markdown = "Markdown";
 export const ScrollView = "ScrollView";
+
+/**
+ * FlatList double (v3-r2): renders the data items through renderItem inside a host
+ * 'FlatList' marker node. Virtualization/separators are not simulated; structural
+ * checks see exactly the rows renderItem produces.
+ */
+export function FlatList(props: any) {
+  const data = props?.data ?? [];
+  const separators = { highlight: () => {}, unhighlight: () => {}, updateProps: () => {} };
+  const items = typeof props?.renderItem === "function"
+    ? data.map((item: any, index: number) => props.renderItem({ item, index, separators }))
+    : null;
+  return createElement("FlatList", props, items);
+}
 export const StreamedText = "StreamedText";
 export const Shortcut = "Shortcut";
 export const ExternalLink = "ExternalLink";

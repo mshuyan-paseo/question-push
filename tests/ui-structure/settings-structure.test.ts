@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createElement as h } from "react";
 import { act } from "react-test-renderer";
-import { renderStructure, assertCleanStructure, structureStats } from "../../scripts/ui-structure/structure-check.ts";
+import { renderStructure, assertCleanStructure, structureStats, unmountStructure } from "../../scripts/ui-structure/structure-check.ts";
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state.ts";
 import { NotificationSettings } from "../../client/notifications.tsx";
 import { notificationPreferences } from "../../shared/settings.ts";
@@ -25,7 +25,7 @@ function ready(values: unknown, extra: Record<string, unknown> = {}) {
   return {
     status: "ready",
     values: notificationPreferences.schema.parse(values),
-    revision: 1,
+    revision: "1",
     saving: false,
     saveError: null,
     save: async () => true,
@@ -46,7 +46,7 @@ test("loading: structure clean", async () => {
   harness.settingsOverride = { status: "loading" };
   const renderer = await renderStructure(h(NotificationSettings, props));
   assertCleanStructure(renderer.toJSON());
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("invalid (error): structure clean, retry + reset actions present", async () => {
@@ -57,7 +57,7 @@ test("invalid (error): structure clean, retry + reset actions present", async ()
   const actions = renderer.root.findAll((n: any) => typeof n.type === "string" && n.props?.label === "重新读取");
   assert.ok(actions.length >= 1);
   assert.ok(renderer.root.findAll((n: any) => typeof n.type === "string" && n.props?.label === "恢复默认设置").length >= 1);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("default preferences: structure clean, category switches present", async () => {
@@ -69,7 +69,7 @@ test("default preferences: structure clean, category switches present", async ()
   assert.ok(byTestId(renderer, "notification-completed"));
   assert.ok(byTestId(renderer, "notification-failed"));
   assert.ok(byTestId(renderer, "notification-stalled"));
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("full customized (stallMinutes 30): structure clean, select reflects value", async () => {
@@ -78,7 +78,7 @@ test("full customized (stallMinutes 30): structure clean, select reflects value"
   const renderer = await renderStructure(h(NotificationSettings, props));
   assertCleanStructure(renderer.toJSON());
   assert.equal(renderer.root.findByProps({ label: "无进展时间" }).props.value, "30");
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("delivery off (enabled=false): category switches disabled, structure clean", async () => {
@@ -89,7 +89,7 @@ test("delivery off (enabled=false): category switches disabled, structure clean"
   assert.equal(byTestId(renderer, "notification-completed").props.disabled, true);
   assert.equal(byTestId(renderer, "notification-stalled").props.disabled, true);
   assert.equal(byTestId(renderer, "notification-enabled").props.disabled, false);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("saving (all rows disabled/locked): structure clean", async () => {
@@ -99,7 +99,7 @@ test("saving (all rows disabled/locked): structure clean", async () => {
   assertCleanStructure(renderer.toJSON());
   assert.equal(byTestId(renderer, "notification-enabled").props.disabled, true);
   assert.equal(renderer.root.findByProps({ label: "恢复默认设置" }).props.disabled, true);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("saveError notice: structure clean", async () => {
@@ -107,7 +107,7 @@ test("saveError notice: structure clean", async () => {
   harness.settingsOverride = ready(fullValues, { saveError: "conflict" });
   const renderer = await renderStructure(h(NotificationSettings, props));
   assertCleanStructure(renderer.toJSON());
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("compact render: structure identical (screen does not branch on layout)", async () => {
@@ -118,8 +118,8 @@ test("compact render: structure identical (screen does not branch on layout)", a
   assertCleanStructure(wide.toJSON());
   assertCleanStructure(compact.toJSON());
   assert.deepEqual(structureStats(compact.toJSON()), structureStats(wide.toJSON()));
-  wide.unmount();
-  compact.unmount();
+  await unmountStructure(wide);
+  await unmountStructure(compact);
 });
 
 test("interaction: toggle enabled off saves the new value, structure clean", async () => {
@@ -133,7 +133,7 @@ test("interaction: toggle enabled off saves the new value, structure clean", asy
   assertCleanStructure(renderer.toJSON());
   assert.equal(saved.length, 1);
   assert.equal(saved[0].enabled, false);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("interaction: change stall minutes saves the new value, structure clean", async () => {
@@ -147,5 +147,5 @@ test("interaction: change stall minutes saves the new value, structure clean", a
   assertCleanStructure(renderer.toJSON());
   assert.equal(saved.length, 1);
   assert.equal(saved[0].stallMinutes, 60);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
