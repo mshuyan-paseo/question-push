@@ -95,8 +95,10 @@ export default function contribute(server: PluginServerContext) {
     } finally { state.polling = false; }
   };
   const watch = (input: NotifyAgent, context: PluginHookContext) => {
-    // Stop is final at the resource-acquisition point: every current and future caller is guarded,
-    // so a continuation that lands after stop never subscribes or writes the watched maps.
+    // Defense in depth at the resource-acquisition point: every current caller already passes a
+    // stop check on a synchronous path before reaching watch (no await between check and call),
+    // so this layer is unreachable today and protects future callers. If a future caller adds an
+    // await between its stop check and watch, this layer becomes load-bearing and needs a test.
     if (stopped) return;
     const cached = context.paseo.agents.ref(input.id).current();
     const agent: NotifyAgent = {
@@ -170,6 +172,9 @@ export default function contribute(server: PluginServerContext) {
       const endingState = watched.get(agent.id);
       if (event.outcome.kind === 'canceled') { stopWatching(agent.id); return; }
       await reconcile(agent.id, true);
+      // Stop may land during this wait; the continuation must not start any further host read,
+      // file write, log line or notification.
+      if (stopped) return;
       if (watched.get(agent.id) === endingState) stopWatching(agent.id);
       let label = '';
       let preview = '';
@@ -188,6 +193,7 @@ export default function contribute(server: PluginServerContext) {
           preview = text;
           label = taskLabel(text + (event.agent.title ?? ''));
         } catch { /* A history-fetch problem must not prevent the completion alert. */ }
+        if (stopped) return; // stop landed during the completion read (success or failure)
         const delegations = await hasPendingDelegations({
           paseoHome: home,
           callerAgentId: agent.id,
@@ -196,6 +202,9 @@ export default function contribute(server: PluginServerContext) {
           firstSeen,
           log,
         });
+        // Stop landed during the delegation check: the in-flight check finishes its own internal
+        // writes, but the continuation adds no log, host read or notification.
+        if (stopped) return;
         if (delegations.pending) {
           log(`Skipped waiting-parent notification; reason=${delegations.source}; agent=${agent.id}; request=turn:${turnKey}; children=${delegations.childIds.map((id) => id.slice(0, 8)).join(',')}`);
           return;

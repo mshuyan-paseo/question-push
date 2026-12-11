@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import test from 'node:test';
 
 import contribute from '../index.server.ts';
@@ -34,6 +34,11 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
 const cacheMissRefs = (id, gate) => ({
   [id]: { current: () => ({ labels: null, pendingPermissions: [] }), refresh: () => gate.promise },
 });
+// Sorted relative paths of every file under a directory, to assert "zero file writes" by snapshot.
+const treeSnapshot = (dir) => readdirSync(dir, { recursive: true, withFileTypes: true })
+  .filter((entry) => entry.isFile())
+  .map((entry) => relative(dir, join(entry.parentPath, entry.name)))
+  .sort();
 
 // Mirrors the daemon's real discovery contract (fetch_agents_request): archived and background
 // agents are hidden unless the request explicitly asks for them via filter.includeArchived /
@@ -842,6 +847,141 @@ test('a turn-end continuation whose identity refresh lands after stop performs n
     assert.equal(h.refetchCalls.length, 0);
     assert.equal(h.subscriptions.length, 0);
     assert.equal(h.sendCalls.length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+// Review finding 2 (C3): stop can also land during agent.turn.after's own waits — the final
+// reconcile, the completion read, the delegation check — after the identity guard already passed.
+// Each continuation must re-check stopped so a stopped plugin never starts another host read,
+// file write, log line or notification. Waits are gated with deferreds; the real fs read inside
+// the delegation check is awaited with a bounded condition flush, never a fixed sleep.
+
+test('stop during the turn-end final reconcile wait performs no host read, file write or notification', async () => {
+  let gate = null;
+  const listCalls = [];
+  const h = harness({
+    settings: readySettings(),
+    listAgents: async (options) => { listCalls.push(options); return emptyPage; },
+    refs: { 'main-1': { refetch: () => (gate ? gate.promise : Promise.resolve({ entries: [] })) } },
+  });
+  try {
+    // A record whose child cannot be checked makes the delegation check write first-seen and log.
+    writeFileSync(join(h.home, 'finish-subscriptions.json'), JSON.stringify([
+      { callerAgentId: 'main-1', childAgentId: 'child-local' },
+    ]));
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await flush(); // the subscription-ready reconcile settles (refetch #1)
+    assert.equal(h.refetchCalls.length, 1);
+    gate = deferred(); // only turn.after's final reconcile waits on this gate
+    const pending = h.hooks.get('agent.turn.after')(
+      { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } },
+      h.context,
+    );
+    for (let i = 0; i < 100 && h.refetchCalls.length < 2; i += 1) await flush();
+    assert.equal(h.refetchCalls.length, 2); // the hook is waiting inside the final reconcile
+    const delegationLists = () => listCalls.filter((o) => o?.filter?.includeArchived === true).length;
+    const before = { refetch: h.refetchCalls.length, lists: delegationLists(), logs: h.logs.length, files: treeSnapshot(h.home) };
+    h.dispose();
+    gate.resolve({ entries: [] });
+    await pending;
+    await flush();
+    assert.equal(h.refetchCalls.length, before.refetch); // no completion read after stop
+    assert.equal(delegationLists(), before.lists); // no delegation list after stop
+    assert.deepEqual(treeSnapshot(h.home), before.files); // no first-seen file write
+    assert.equal(h.logs.length, before.logs); // no Skipped log
+    assert.equal(h.sendCalls.length, 0);
+    assert.equal(h.subscriptions.filter((s) => s.active).length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+for (const [mode, settle] of [
+  ['success', (gate) => gate.resolve({ entries: [] })],
+  ['failure', (gate) => gate.reject(new Error('history offline'))],
+]) {
+  test(`stop during the turn-end completion read (${mode}) performs no delegation check, file write or notification`, async () => {
+    const gate = deferred();
+    let refetchCount = 0;
+    const listCalls = [];
+    const h = harness({
+      settings: readySettings(),
+      listAgents: async (options) => { listCalls.push(options); return emptyPage; },
+      refs: {
+        'main-1': {
+          // #1 subscription-ready reconcile, #2 final reconcile, #3 the completion read.
+          refetch: () => { refetchCount += 1; return refetchCount === 3 ? gate.promise : Promise.resolve({ entries: [] }); },
+        },
+      },
+    });
+    try {
+      writeFileSync(join(h.home, 'finish-subscriptions.json'), JSON.stringify([
+        { callerAgentId: 'main-1', childAgentId: 'child-local' },
+      ]));
+      await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+      await flush();
+      const pending = h.hooks.get('agent.turn.after')(
+        { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } },
+        h.context,
+      );
+      for (let i = 0; i < 100 && h.refetchCalls.length < 3; i += 1) await flush();
+      assert.equal(h.refetchCalls.length, 3); // the hook is waiting inside the completion read
+      const delegationLists = () => listCalls.filter((o) => o?.filter?.includeArchived === true).length;
+      const before = { lists: delegationLists(), logs: h.logs.length, files: treeSnapshot(h.home) };
+      h.dispose();
+      settle(gate);
+      await pending;
+      await flush();
+      assert.equal(h.refetchCalls.length, 3); // no further host read
+      assert.equal(delegationLists(), before.lists); // the delegation check never starts
+      assert.deepEqual(treeSnapshot(h.home), before.files); // no first-seen file write
+      assert.equal(h.logs.length, before.logs); // no Skipped log
+      assert.equal(h.sendCalls.length, 0);
+    } finally {
+      h.cleanup();
+    }
+  });
+}
+
+test('stop during the turn-end delegation check logs nothing and delivers nothing', async () => {
+  const gate = deferred();
+  const listCalls = [];
+  const h = harness({
+    settings: readySettings(),
+    listAgents: async (options) => {
+      listCalls.push(options);
+      // Bootstrap discovery resolves; the delegation check (includeArchived) waits on the gate.
+      return options?.filter?.includeArchived === true ? gate.promise : emptyPage;
+    },
+  });
+  try {
+    writeFileSync(join(h.home, 'finish-subscriptions.json'), JSON.stringify([
+      { callerAgentId: 'main-1', childAgentId: 'child-local' },
+    ]));
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await flush();
+    const pending = h.hooks.get('agent.turn.after')(
+      { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } },
+      h.context,
+    );
+    // The check reads finish-subscriptions.json from the real fs before listing; flush until the
+    // gated list call is observed (bounded condition wait, not a fixed sleep).
+    const delegationListed = () => listCalls.some((o) => o?.filter?.includeArchived === true);
+    for (let i = 0; i < 200 && !delegationListed(); i += 1) await flush();
+    assert.ok(delegationListed(), 'the delegation check must reach its gated list call');
+    const before = { logs: h.logs.length, refetch: h.refetchCalls.length, lists: listCalls.length };
+    h.dispose();
+    gate.resolve(emptyPage);
+    await pending;
+    await flush();
+    // The in-flight check finishes its own internal first-seen write (it cannot observe stop);
+    // the continuation after it must add no log, no host read and no notification.
+    assert.equal(h.logs.length, before.logs);
+    assert.equal(h.sendCalls.length, 0);
+    assert.equal(h.refetchCalls.length, before.refetch);
+    assert.equal(listCalls.length, before.lists);
   } finally {
     h.cleanup();
   }
