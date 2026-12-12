@@ -4,13 +4,15 @@
  */
 export interface GuardProblem {
   entry: string;
-  kind: "missing" | "extra" | "unrecognized-export";
+  kind: "missing" | "extra" | "unrecognized-export" | "version-mismatch";
   name: string;
 }
 export interface GuardResult {
   ok: boolean;
   problems: GuardProblem[];
   counts: Array<{ entry: string; sdk: number; mock: number }>;
+  /** Installed @getpaseo/plugin version read from sdkDir/package.json (v3-r3). */
+  sdkVersion: string;
 }
 export interface DtsParseResult {
   names: string[];

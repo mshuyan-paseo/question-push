@@ -23,7 +23,11 @@
  *    exactly that surface. The dist JS is NOT authoritative — verified on 0.20.3:
  *    dist/client/ui.js is `export {};` and dist/client/index.js omits
  *    openExternalUrl/useSettings/etc. that the .d.ts declares and shipping plugins
- *    import. G1 guarantees the installed SDK version equals the host version.
+ *    import. Version premise (v3-r3, R4-v3 S1): G1 enforces declared === host AND
+ *    installed === host; this guard enforces installed === declared (repo package.json)
+ *    and reports the installed version. Together: installed SDK === host version, so
+ *    the .d.ts the guard parses is the host's contract surface. (Before v3-r3 this
+ *    comment claimed G1 alone guaranteed the installed version — it did not.)
  *  - Mock side: parses `export function/const/class/let/var NAME` declarations.
  *    Standard doubles MUST use only these export forms (no `export {}` re-exports);
  *    any other form would surface as a loud missing-name failure, never silent drift.
@@ -34,7 +38,6 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -137,6 +140,23 @@ export function mockValueExports(mockPath) {
 export function runAlignmentGuard({ sdkDir, mocksDir = HERE }) {
   const problems = [];
   const counts = [];
+  // v3-r3 S1: installed SDK version must equal the repo's declaration. G1 separately
+  // enforces declared === host and installed === host; this closes the loop for G2 runs.
+  let sdkVersion = '<unreadable>';
+  try { sdkVersion = JSON.parse(readFileSync(path.join(sdkDir, 'package.json'), 'utf8')).version; } catch {}
+  const repoRoot = path.resolve(mocksDir, '..', '..');
+  let declared;
+  try {
+    const repoPkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+    declared = repoPkg.dependencies?.['@getpaseo/plugin']
+      ?? repoPkg.devDependencies?.['@getpaseo/plugin']
+      ?? repoPkg.peerDependencies?.['@getpaseo/plugin'];
+  } catch {
+    // no repo package.json (e.g. CLI with explicit --mocks-dir): skip declaration comparison
+  }
+  if (declared !== undefined && sdkVersion !== declared) {
+    problems.push({ entry: '@getpaseo/plugin', kind: 'version-mismatch', name: `installed=${sdkVersion} declared=${JSON.stringify(declared)} (must be exactly equal; run npm install)` });
+  }
   for (const entry of GUARD_ENTRIES) {
     const dtsPath = path.join(sdkDir, entry.dts);
     const { names: sdkNames, problems: parseProblems } = sdkValueExports(dtsPath);
@@ -150,35 +170,28 @@ export function runAlignmentGuard({ sdkDir, mocksDir = HERE }) {
     for (const name of mockNames) if (!sdkSet.has(name)) problems.push({ entry: entry.specifier, kind: 'extra', name });
     counts.push({ entry: entry.specifier, sdk: sdkNames.length, mock: mockNames.length });
   }
-  return { ok: problems.length === 0, problems, counts };
+  return { ok: problems.length === 0, problems, counts, sdkVersion };
 }
 
 export function formatGuardReport(result) {
   const lines = result.problems.map((p) => `${p.entry}: ${p.kind} ${p.name}`);
   const head = result.ok
-    ? `[ui-structure alignment] PASS (${result.counts.map((c) => `${c.entry}=${c.sdk}`).join(', ')})`
+    ? `[ui-structure alignment] PASS (installed SDK ${result.sdkVersion}; ${result.counts.map((c) => `${c.entry}=${c.sdk}`).join(', ')})`
     : `[ui-structure alignment] FAIL — standard doubles diverge from the installed SDK (or the SDK uses an export form the guard cannot parse):\n  ${lines.join('\n  ')}\n停手汇报主控（CANON-V3-R2 §2.3），不得修改标准替身绕过。`;
   return head;
 }
 
-/** Resolve the installed SDK directory from a module URL inside the adopting repo.
- * The SDK's "exports" does not expose ./package.json, so resolve the main entry
- * (dist/index.js) and walk up to the package directory by name. */
+/** Resolve the installed SDK directory by walking up from a module URL inside the
+ * adopting repo and reading node_modules/@getpaseo/plugin/package.json DIRECTLY.
+ * (v3-r3: require.resolve would realpath junctions/symlinks and could report a
+ * different installation than the one the repo actually uses.) */
 export function resolveSdkDir(fromUrl) {
-  const requireFn = createRequire(fromUrl);
-  const entry = requireFn.resolve('@getpaseo/plugin');
-  let dir = path.dirname(entry);
+  let dir = path.dirname(fileURLToPath(fromUrl));
   for (;;) {
-    const manifest = path.join(dir, 'package.json');
-    if (existsSync(manifest)) {
-      try {
-        if (JSON.parse(readFileSync(manifest, 'utf8')).name === '@getpaseo/plugin') return dir;
-      } catch {
-        // keep walking
-      }
-    }
+    const candidate = path.join(dir, 'node_modules', '@getpaseo', 'plugin');
+    if (existsSync(path.join(candidate, 'package.json'))) return candidate;
     const parent = path.dirname(dir);
-    if (parent === dir) throw new Error('[ui-structure] cannot locate the installed @getpaseo/plugin package directory');
+    if (parent === dir) throw new Error('[ui-structure] cannot locate the installed @getpaseo/plugin package directory (run npm install; CLI outside a repo needs --sdk-dir)');
     dir = parent;
   }
 }

@@ -10,9 +10,13 @@ import ts from 'typescript';
  * 结构正确性以 scripts/ui-structure 的运行时检查（G2，渲染真实组件树）为准。
  * (GATE-REDESIGN §3.4; SPIKE-REPORT §3.6.)
  *
- * Retained rules (behavior unchanged from canonical-v2):
- *   U1: SettingsSection must not use the `trailing` attribute (HeadingTrailing is a
- *       heading-only slot: height:0, flexShrink:1 — text buttons collapse on narrow screens).
+ * Retained rules (U3/U4/U5a behavior unchanged from canonical-v2; U1 broadened in v3-r3):
+ *   U1: SettingsSection/SettingsGroup must not use the `trailing` attribute (HeadingTrailing
+ *       is a heading-only slot: height:0, flexShrink:1 — text buttons collapse on narrow
+ *       screens). v3-r3 (R4-v3 B1): literal SettingsCard/Settings* rows inside `info` or
+ *       `trailing` are also flagged — host renders info inside Text (SettingsInfoTip), so
+ *       cards/rows there are illegal nesting. Quick hint only; dynamic writings are proven
+ *       by the runtime G2 check (rule U6).
  *   U3: row components' `label` must not be an empty / whitespace-only string literal.
  *   U4: SettingsCard must not nest inside another SettingsCard at any JSX depth (same file).
  *   U5a: a Fragment reaching a SettingsCard child slot (directly, via conditionals or a .map
@@ -242,10 +246,29 @@ function checkFile(file, src, violations) {
     const tag = jsxTagName(node);
     if (!tag) return;
 
-    if (tag === 'SettingsSection') {
+    if (tag === 'SettingsSection' || tag === 'SettingsGroup') {
       const trailing = findAttribute(node, 'trailing');
       if (trailing) {
-        report('U1', trailing, 'SettingsSection.trailing is a heading-only slot (HeadingTrailing height:0, flexShrink:1); move text actions into the section body (first/last direct child of SettingsCard).');
+        report('U1', trailing, 'SettingsSection/SettingsGroup.trailing is a heading-only slot (HeadingTrailing height:0, flexShrink:1); move text actions into the section body (first/last direct child of SettingsCard).');
+      }
+      // v3-r3 (R4-v3 B1) quick hint: literal SettingsCard / Settings* rows inside
+      // info/trailing are heading-slot misuse (host: info renders inside Text via
+      // SettingsInfoTip; trailing is height:0). Dynamic writings are G2's job.
+      for (const slotName of ['info', 'trailing']) {
+        const attr = findAttribute(node, slotName);
+        if (!attr?.initializer) continue;
+        const found = new Set();
+        const scan = (n) => {
+          if (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) {
+            const t = jsxTagName(n);
+            if (t === 'SettingsCard' || ROW_COMPONENTS.has(t)) found.add(t);
+          }
+          ts.forEachChild(n, scan);
+        };
+        scan(attr.initializer);
+        if (found.size > 0) {
+          report('U1', attr, `SettingsSection/SettingsGroup.${slotName} must not contain SettingsCard/Settings* rows (found ${[...found].join(', ')}); heading/info slots are text/inline-only. Move cards/rows into the section body.`);
+        }
       }
     }
 

@@ -14,8 +14,19 @@
  *       explicitly allows SettingsSection as nearest ancestor).
  *   U1  SettingsSection trailing must not contain non-empty text (text buttons collapse).
  *   U3  host row label must be non-empty at render time.
+ *   U6  (v3-r3, R4-v3 B1) container placement: SettingsCard / SettingsSection must not
+ *       sit inside heading slots (section-info / section-trailing / section-header /
+ *       section-title-row), inside a host row (its control slot), or inside Text /
+ *       Pressable; host rows must not sit inside heading slots. Cards inside plain
+ *       View / ScrollView / Modal remain allowed. Host source: SettingsInfoTip renders
+ *       info inside Text; HeadingTrailing is height:0; row children render in the
+ *       control slot (bundle modules 853/1565/1567).
+ *   U7  (v3-r3, R4-v3 S2) exceptionTestIDs must not exempt a container whose subtree
+ *       contains host Settings* rows (ADOPTION §10.7). Such an exception is IGNORED
+ *       and reported; U5/U2 then apply normally.
  * Registered exceptions (exceptionTestIDs): plugin-owned self-dividing containers
- * (Divided-like). Their subtrees are exempt from U2/U5 row-position rules.
+ * (Divided-like) with ZERO host rows. Their subtrees are exempt from U2/U5 row-position
+ * rules only.
  *
  * Converged public API for repo scenario tests (see ADOPTION.md):
  *   renderStructure(element)        — render with react-test-renderer inside act()
@@ -35,6 +46,12 @@ export const ROW_TYPES = new Set([
   "SettingsAction",
 ]);
 
+// v3-r3 U6: heading slots (host renders title/info/trailing, not content) and
+// textual/pressable wrappers that must never contain a card or section.
+const HEADING_MARKERS = new Set(["section-info", "section-trailing", "section-header", "section-title-row"]);
+const TEXTUAL_WRAPPERS = new Set(["Text", "Pressable"]);
+const NO_EXCEPTIONS: Set<string> = new Set();
+
 export interface JsonNode {
   type: string;
   props: Record<string, any>;
@@ -42,7 +59,7 @@ export interface JsonNode {
 }
 
 export interface Violation {
-  rule: "U1" | "U2" | "U3" | "U4" | "U5";
+  rule: "U1" | "U2" | "U3" | "U4" | "U5" | "U6" | "U7";
   message: string;
 }
 
@@ -99,13 +116,40 @@ function hasTextContent(n: JsonNode): boolean {
 export function checkStructure(root: JsonNode | Array<JsonNode | string> | string | null, opts: CheckOptions = {}): CheckResult {
   const violations: Violation[] = [];
   const stats = { cards: 0, slots: 0, rows: 0, sections: 0, zeroRowSlots: [] as string[] };
-  const exceptions = new Set(opts.exceptionTestIDs ?? []);
+  const rawExceptions = new Set(opts.exceptionTestIDs ?? []);
+  const exceptions = new Set<string>();
   const allowSection = opts.allowSectionDirectRows !== false;
 
   function walk(n: JsonNode | string, ancestors: JsonNode[], exempt: boolean) {
     if (typeof n === "string") return;
+    // Exceptions are pre-validated below (U7): only containers with ZERO host rows
+    // enter the `exceptions` set, so U5 counting and U2 see invalid ones as ordinary.
     const ex = exempt || exceptions.has(n.props?.testID);
     const m = marker(n);
+
+    // v3-r3 U6: cards/sections/rows placed into non-content slots.
+    // Rows inside a card slot are governed by U5/U2, not U6 (shielded): a misplaced
+    // CARD is the violation, not each row it legitimately contains.
+    const isCard = m === "SettingsCard";
+    const isSection = m === "SettingsSection";
+    if (isCard || isSection || isRow(n)) {
+      for (let i = ancestors.length - 1; i >= 0; i -= 1) {
+        const a = ancestors[i];
+        const am = marker(a);
+        if (isRow(n) && am === "card-slot") break;
+        let reason: string | null = null;
+        if (HEADING_MARKERS.has(am)) reason = `inside heading slot ${am}`;
+        else if ((isCard || isSection) && isRow(a)) reason = `inside host row ${a.type} (control slot)`;
+        else if ((isCard || isSection) && TEXTUAL_WRAPPERS.has(a.type)) reason = `inside ${a.type}`;
+        if (reason) {
+          violations.push({
+            rule: "U6",
+            message: `${isCard ? "SettingsCard" : isSection ? "SettingsSection" : n.type} ${reason}; heading/info/trailing/control slots are text/inline-only — move cards/rows into the section body or card direct children`,
+          });
+          break;
+        }
+      }
+    }
 
     if (m === "SettingsCard") {
       stats.cards += 1;
@@ -156,6 +200,33 @@ export function checkStructure(root: JsonNode | Array<JsonNode | string> | strin
   }
 
   const roots = Array.isArray(root) ? root : root == null ? [] : [root];
+
+  // v3-r3 U7 pre-pass: an exceptionTestIDs entry whose container subtree contains host
+  // Settings* rows is INVALID (ADOPTION §10.7) — report it and do not exempt it, so
+  // U5/U2 apply normally. Valid exceptions (zero host rows) are kept.
+  const invalidExceptions = new Set<string>();
+  function validateExceptions(n: JsonNode | string) {
+    if (typeof n === "string") return;
+    const tid = n.props?.testID;
+    if (tid && rawExceptions.has(tid)) {
+      if (countRows(n, false, NO_EXCEPTIONS) > 0) {
+        // any occurrence with host rows invalidates the whole testID entry
+        if (!invalidExceptions.has(tid)) {
+          invalidExceptions.add(tid);
+          violations.push({
+            rule: "U7",
+            message: `exceptionTestIDs must not exempt container #${tid} containing host Settings* rows (ADOPTION §10.7); exception ignored`,
+          });
+        }
+        exceptions.delete(tid);
+      } else if (!invalidExceptions.has(tid)) {
+        exceptions.add(tid);
+      }
+    }
+    for (const c of n.children ?? []) validateExceptions(c);
+  }
+  for (const r of roots) validateExceptions(r);
+
   for (const r of roots) walk(r, [], false);
   return { violations, stats };
 }

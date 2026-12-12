@@ -9,9 +9,19 @@
  * web-ui bundle (R4 host-settings-card-evidence.txt method) and bump this header.
  * The G1 gate's exact host/SDK version alignment is the natural re-verification checkpoint.
  *
- * Markers (data-spike) let structure-check.ts identify cards/slots/sections in the
- * rendered host tree. Row doubles render opaque host nodes named after the component,
- * carrying their props (label/hint/error/testID...) for U3 and row counting.
+ * v3-r3 slot fidelity (R4-v3 B1; host bundle module 853/1565/1567, evidence
+ * review/scratch-R4-v3/host-section-slots-evidence.txt + SettingsRow extraction):
+ *  - SettingsSection/SettingsGroup.info → host SettingsInfoTip → TooltipContent → **Text**.
+ *    The double wraps info in Text inside the section-info marker (NOT a plain View).
+ *  - trailing → host HeadingTrailing View { height:0, justifyContent:"center", flexShrink:1 }.
+ *  - Settings* row children → host renders them in the row's CONTROL slot
+ *    (View style { flexShrink:1, maxWidth:"100%" }); the double wraps children in a
+ *    row-control marker View. SettingsGroup is the host's deprecated alias of
+ *    SettingsSection with identical slot semantics (host module 1565).
+ *
+ * Markers (data-spike) let structure-check.ts identify cards/slots/sections/heading slots
+ * in the rendered host tree. Row doubles render opaque host nodes named after the
+ * component, carrying their props (label/hint/error/testID...) for U3 and row counting.
  */
 import {
   Children,
@@ -61,18 +71,33 @@ export function SettingsSection({
     createElement(
       View,
       { "data-spike": "section-header" },
-      createElement(Text, null, title),
-      info != null ? createElement(View, { "data-spike": "section-info" }, info) : null,
-      trailing != null ? createElement(View, { "data-spike": "section-trailing" }, trailing) : null,
+      createElement(
+        View,
+        { "data-spike": "section-title-row" },
+        createElement(Text, null, title),
+        // host: SettingsInfoTip → TooltipContent → Text(info). The tooltip trigger
+        // (icon Pressable) is omitted; the structural fact is info lands INSIDE Text.
+        info != null
+          ? createElement(View, { "data-spike": "section-info" }, createElement(Text, { style: { maxWidth: 280 } }, info))
+          : null,
+      ),
+      // host HeadingTrailing: View { height:0, justifyContent:"center", flexShrink:1 }
+      trailing != null
+        ? createElement(View, { "data-spike": "section-trailing", style: { height: 0, justifyContent: "center", flexShrink: 1 } }, trailing)
+        : null,
     ),
     children,
   );
 }
 
+// Host SettingsGroup is the deprecated alias of SettingsSection with identical
+// title/info/trailing slot semantics (host module 1565) — same double, same markers.
 export const SettingsGroup = SettingsSection;
 
 // Row doubles: opaque host nodes named after the host component. SettingsInput also
 // exposes the SettingsInputHandle contract (focus/blur/getText/replaceText).
+// v3-r3: children render inside a row-control marker View, mirroring the host's
+// control slot (View { flexShrink:1, maxWidth:"100%" }, host module 853).
 function makeRowDouble(name: string) {
   const Double = forwardRef<any, any>((props, ref) => {
     useImperativeHandle(
@@ -85,7 +110,14 @@ function makeRowDouble(name: string) {
       }),
       [],
     );
-    return createElement(name, props);
+    const { children, ...rest } = props ?? {};
+    return createElement(
+      name,
+      rest,
+      children != null
+        ? createElement(View, { "data-spike": "row-control", style: { flexShrink: 1, maxWidth: "100%" } }, children)
+        : null,
+    );
   });
   Double.displayName = name;
   return Double;
