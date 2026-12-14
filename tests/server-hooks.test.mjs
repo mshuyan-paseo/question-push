@@ -953,6 +953,117 @@ test('v2.1.2: agent.archive.after releases the watch and the per-agent maps', as
   }
 });
 
+// v2.1.3: the archive hook is synchronous at entry — no identity await, no host RPC.
+test('v2.1.3: agent.archive.after issues no identity refresh, for observed and never-observed sessions alike', async () => {
+  const refreshCalls = [];
+  const refresh = async () => { refreshCalls.push('refresh'); return { agent: { labels: {} } }; };
+  const h = harness({ settings: readySettings(), refs: {
+    'main-1': { current: () => ({ labels: null, pendingPermissions: [] }), refresh },
+    'main-unobserved': { current: () => ({ labels: null, pendingPermissions: [] }), refresh },
+  } });
+  try {
+    // The watch itself needs one refresh (labels unknown synchronously); the archive needs none.
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    assert.equal(refreshCalls.length, 1);
+    await h.fire('agent.archive.after', { agent: agent('main-1'), archivedAt: '2026-11-05T00:00:00.000Z' });
+    assert.equal(refreshCalls.length, 1);
+    assert.equal(h.subscriptions.filter((s) => s.active).length, 0);
+    // A batch archive of sessions the plugin never observed is free of host reads.
+    await h.fire('agent.archive.after', { agent: agent('main-unobserved'), archivedAt: '2026-11-05T00:00:00.000Z' });
+    await h.fire('agent.archive.after', { agent: agent('child-1', 'main-1'), archivedAt: '2026-11-05T00:00:00.000Z' });
+    assert.equal(refreshCalls.length, 1);
+    assert.equal(h.sendCalls.length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('v2.1.3: an archive whose old identity refresh would still be in flight cannot kill the watch of a reopened turn', async () => {
+  // The daemon answers the FIRST refresh slowly (the one the v2.1.2 archive hook used to await)
+  // and the reopened turn's refresh at once.
+  const slow = deferred();
+  let calls = 0;
+  const h = harness({ settings: readySettings(), refs: {
+    'main-1': {
+      current: () => ({ labels: null, pendingPermissions: [] }),
+      refresh: async () => { calls += 1; if (calls === 1) await slow.promise; return { agent: { labels: {} } }; },
+    },
+  } });
+  try {
+    const archived = h.hooks.get('agent.archive.after')({ agent: agent('main-1'), archivedAt: '2026-11-05T00:00:00.000Z' }, h.context);
+    assert.ok(archived instanceof Promise);
+    // The archive settles without waiting for any host answer: a hook that parked on an identity
+    // refresh would lose this race.
+    await Promise.race([archived, flush().then(() => { throw new Error('agent.archive.after waited for a host answer'); })]);
+    assert.equal(calls, 0);
+    slow.resolve();
+    // The session is reopened right after: its new turn is watched.
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't2' });
+    assert.equal(calls, 1);
+    assert.equal(h.subscriptions.filter((s) => s.id === 'main-1' && s.active).length, 1);
+    await flush();
+    // Nothing from the archive lands later to remove the reopened turn's watch.
+    assert.equal(h.subscriptions.filter((s) => s.id === 'main-1' && s.active).length, 1);
+    // A stale turn.before continuation from before the archive creates no zombie watch.
+    const stale = h.hooks.get('agent.turn.before')({ agent: agent('main-1'), turnId: 't3' }, h.context);
+    await h.fire('agent.archive.after', { agent: agent('main-1'), archivedAt: '2026-11-05T00:00:00.000Z' });
+    await stale;
+    assert.equal(h.subscriptions.filter((s) => s.id === 'main-1' && s.active).length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+// v2.1.3: the stall watchdog pages through the agent list before pushing; a turn that ended,
+// was cancelled or got archived meanwhile must not receive a stale "no progress" alert.
+for (const [name, endTurn] of [
+  ['completed', (h) => h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } })],
+  ['cancelled', (h) => h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'canceled' } })],
+  ['archived', (h) => h.fire('agent.archive.after', { agent: agent('main-1'), archivedAt: '2026-11-05T00:00:00.000Z' })],
+]) {
+  test(`v2.1.3: no stall alert for a turn that was ${name} while the watchdog's delegation check was in flight`, async () => {
+    const { refs } = waitingOnRefs('main-1', 0);
+    // The watchdog's own waitingOn read (the first refresh) stays pending until released; every
+    // later refresh — the turn-end or the reopened turn — answers at once.
+    const gate = deferred();
+    let calls = 0;
+    refs['main-1'].refresh = async () => { calls += 1; if (calls === 1) await gate.promise; return { agent: refs['main-1'].current() }; };
+    const h = harness({ settings: readySettings(), refs });
+    try {
+      await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+      h.advance(21 * MINUTE);
+      // The tick reaches the delegation check and parks there on the gate.
+      const ticking = h.tick();
+      await flush();
+      assert.equal(calls, 1);
+      await endTurn(h);
+      gate.resolve();
+      await ticking;
+      await flush();
+      // Only the turn's own outcome was pushed (a completion alert for a completed turn), never a stall alert.
+      assert.deepEqual(h.sendCalls.map((c) => c.data.kind).filter((kind) => kind === 'stalled'), []);
+      assert.ok(!h.logs.some((l) => l.includes('Skipped waiting-parent stall alert; agent=main-1')));
+    } finally {
+      h.cleanup();
+    }
+  });
+}
+
+test('v2.1.3: a turn that is still running when the delegation check answers still gets its stall alert', async () => {
+  const { refs } = waitingOnRefs('main-1', 0);
+  const h = harness({ settings: readySettings(), refs });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    h.advance(21 * MINUTE);
+    await h.tick();
+    assert.equal(h.sendCalls.length, 1);
+    assert.equal(h.sendCalls[0].data.kind, 'stalled');
+    assert.equal(h.sendCalls[0].open.agentId, 'main-1');
+  } finally {
+    h.cleanup();
+  }
+});
+
 test('v2.1.2: close.after keeps the closed marker that blocks a stale bootstrap snapshot', async () => {
   // bootstrap's list is in flight while close lands; the stale `running` snapshot must
   // not re-watch the just-closed agent (the endedAgents/revisions race guard).

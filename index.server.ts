@@ -258,12 +258,17 @@ export default function contribute(server: PluginServerContext) {
       forgetClosedTurnState(agent.id);
     }),
     server.addHook('agent.archive.after', async (event, context) => {
-      // An archived session is never observed again: drop its watch and per-agent
-      // state so long-running daemons do not accumulate entries for dead sessions.
-      const agent = await resolveIdentity(event.agent, context);
-      if (stopped || !isMainAgent(agent)) return;
-      stopWatching(agent.id);
-      forgetAgent(agent.id);
+      // v2.1.3: an archived session is never observed again, so its state is released
+      // synchronously at entry — no identity await and no host RPC. Awaiting `resolveIdentity`
+      // here made a batch archive of sessions the plugin never observed issue a `refresh()` RPC
+      // per session, and left a window in which a stale turn continuation could re-watch the
+      // session between the archive and the cleanup. Child sessions hold only the turn-epoch and
+      // turn-id entries the synchronous hooks write for every agent; releasing those too is
+      // strictly more complete than the old main-only path, which never released them.
+      if (stopped) return;
+      bumpTurnEpoch(event.agent.id);
+      stopWatching(event.agent.id);
+      forgetAgent(event.agent.id);
     }),
     server.addHook('agent.turn.after', async (event, context) => {
       const epoch = bumpTurnEpoch(event.agent.id);
@@ -359,6 +364,10 @@ export default function contribute(server: PluginServerContext) {
       });
       // Stop may land during the delegation check: no log, host read or push afterwards.
       if (stopped) return;
+      // v2.1.3: the check paged through the agent list; the turn may have ended, been cancelled
+      // or archived meanwhile (stopWatching replaced or removed the state). Only the state this
+      // alert was computed from may still push — the same guard reconcile and watch apply.
+      if (watched.get(alert.agentId) !== state) continue;
       if (delegations.pending) {
         log(`Skipped waiting-parent stall alert; reason=${delegations.source}; agent=${agent.id}; ${delegationDetail(delegations)}`);
         tracker.observe(alert.agentId, Date.now());
