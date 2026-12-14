@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { createNotifier, errorFingerprint, isMainAgent, type NotifyAgent } from './server/notify.ts';
 import { hasPendingDelegations, type PendingDelegations } from './server/delegations.ts';
 import { collectAllAgentPages } from './server/agents.ts';
+import { pruneMissingAgentState } from './server/state-prune.ts';
 import { ActivityTracker } from './server/activity.ts';
 import { currentTurnItems } from './server/operations.ts';
 import { latestReply, latestOutput, plainPreview, taskLabel } from './server/content.ts';
@@ -46,9 +47,10 @@ export default function contribute(server: PluginServerContext) {
   // - with neither available, an instance-unique key (nonce + synchronous epoch) prefers
   //   over-push to swallowing. The plugin does not promise stronger uniqueness than the host.
   // INSTANCE_NONCE is generated once per contribute(). v2.1.2: every per-agent map below
-  // (lastStartedTurnId, endedAgents, revisions, turnEpochs) is released by forgetAgent() on
-  // agent.close.after / agent.archive.after so a long-running daemon no longer grows them
-  // without bound. A null terminal that lands AFTER its close loses the turnId attribution
+  // (lastStartedTurnId, endedAgents, revisions, turnEpochs; v2.1.4 adds pendingCompletions) is
+  // released by forgetAgent() on agent.close.after / agent.archive.after so a long-running daemon
+  // no longer grows them without bound (endedAgents/revisions/pendingCompletions of sessions that
+  // are deleted without a close event are released by the periodic prune of the 30s tick, v2.1.4). A null terminal that lands AFTER its close loses the turnId attribution
   // and falls back to the nonce key (over-push, never swallowing) — the accepted trade-off.
   const INSTANCE_NONCE = randomUUID();
   const lastStartedTurnId = new Map<string, string>();
@@ -69,11 +71,50 @@ export default function contribute(server: PluginServerContext) {
     return epoch;
   };
   const currentTurnEpoch = (id: string): number => turnEpochs.get(id) ?? 0;
+  // v2.1.4 QP-1/QP-2: completions deferred while the session was still waiting on work it started.
+  // A completed turn whose `waitingOn` (or running local child) check says "waiting" used to be
+  // dropped outright. That is right when the session then starts a new turn (the new turn's own
+  // completion supersedes it), but under the 0.21.4 unified `waitingOn` model a session that waits
+  // on a background task / standalone process and never opens a new turn lost its summary forever
+  // (the user turned the native "agent finished" notification off). Such a completion is kept here
+  // and re-delivered by the 30s tick once the wait is over.
+  //
+  // Anti-double-push rule — the queue is cleared from FOUR synchronous entries, so an entry can
+  // only ever be pushed when no newer turn/close/archive happened since it was deferred:
+  //   agent.turn.before (a new turn makes the old completion obsolete at once),
+  //   agent.turn.after (any newer turn end replaces/cancels the previous deferred one),
+  //   agent.close.after (after the epoch is confirmed) and agent.archive.after (forgetAgent);
+  //   stop() clears everything. The tick also drops entries whose epoch moved, that became watched
+  //   again, or whose session is archived/closed/vanished.
+  const MAX_PENDING_COMPLETIONS = 200;
+  type PendingCompletion = { agent: NotifyAgent; requestId: string; label: string; preview: string; epoch: number; context: PluginHookContext };
+  const pendingCompletions = new Map<string, PendingCompletion>();
+  const deferCompletion = (entry: PendingCompletion) => {
+    // One entry per session (the newest completion wins) and a hard cap: the oldest entry is
+    // evicted first, so a daemon with thousands of waiting sessions cannot grow this without bound.
+    pendingCompletions.delete(entry.agent.id);
+    if (pendingCompletions.size >= MAX_PENDING_COMPLETIONS) {
+      const oldest = pendingCompletions.keys().next().value;
+      if (oldest !== undefined) pendingCompletions.delete(oldest);
+    }
+    pendingCompletions.set(entry.agent.id, entry);
+  };
+  // v2.1.4 QP-4: endedAgents/revisions are otherwise only released by the FIRST bootstrap list
+  // (once per plugin run) or by a session's next turn/archive, so on a long-running daemon they
+  // grow with every session that ends and is later deleted. The 30s tick counts up to
+  // PRUNE_EVERY_TICKS (~10 minutes) and then walks the full agent list once to release the
+  // entries of sessions that no longer exist (deferred completions of vanished sessions too).
+  // `lastBootstrapContext` is the most recent hook context that can issue that list read.
+  const PRUNE_EVERY_TICKS = 20;
+  let pruneTickCounter = 0;
+  let lastBootstrapContext: PluginHookContext | null = null;
   const forgetAgent = (id: string) => {
     lastStartedTurnId.delete(id);
     endedAgents.delete(id);
     revisions.delete(id);
     turnEpochs.delete(id);
+    // v2.1.4: an archived session is never notified again, deferred completion included.
+    pendingCompletions.delete(id);
   };
   // close.after is NOT terminal (a session may reopen), so its endedAgents marker and
   // revision bump must survive a bootstrap list that is still in flight: both are the
@@ -183,6 +224,8 @@ export default function contribute(server: PluginServerContext) {
   };
   let initialized = false;
   const bootstrap = (context: PluginHookContext) => {
+    // v2.1.4: remembered for the periodic prune below, which needs a context able to list agents.
+    lastBootstrapContext = context;
     if (initialized) return;
     initialized = true;
     const before = new Map(revisions);
@@ -209,6 +252,9 @@ export default function contribute(server: PluginServerContext) {
   const hookRemovers = [
     server.addHook('agent.turn.before', async (event, context) => {
       const epoch = bumpTurnEpoch(event.agent.id);
+      // v2.1.4: a new turn makes the previous turn's deferred completion obsolete at once —
+      // only this turn's own completion may be pushed later, never the old one as well.
+      pendingCompletions.delete(event.agent.id);
       // Synchronous entry, before any await: remember the host's turn identity so a later null
       // terminal (late/duplicate terminal of this turn) attributes to it. turn_started always
       // carries a turnId (agent-manager.js:228-231); only non-null values are recorded.
@@ -251,6 +297,8 @@ export default function contribute(server: PluginServerContext) {
       // must not end the agent or stop its watch.
       if (currentTurnEpoch(agent.id) !== epoch) return;
       endedAgents.add(agent.id);
+      // v2.1.4: a closed session is never notified again; its deferred completion goes with it.
+      pendingCompletions.delete(agent.id);
       stopWatching(agent.id);
       // v2.1.2: the turn attribution and epoch of a closed session are dead state
       // (a late null terminal then falls back to the nonce key: over-push, never
@@ -272,6 +320,9 @@ export default function contribute(server: PluginServerContext) {
     }),
     server.addHook('agent.turn.after', async (event, context) => {
       const epoch = bumpTurnEpoch(event.agent.id);
+      // v2.1.4: any newer turn end replaces/cancels this session's previous deferred completion
+      // (synchronously, before any await); this turn may enqueue its own entry below.
+      pendingCompletions.delete(event.agent.id);
       // Synchronous entry, before any await: derive this event's dedup key from its OWN turn
       // identity, never from shared state another hook may have rewritten (the old turnKeys read
       // let a late completion steal the new turn's key and swallow its notification). Non-null
@@ -327,6 +378,14 @@ export default function contribute(server: PluginServerContext) {
         if (stopped) return;
         if (delegations.pending) {
           log(`Skipped waiting-parent notification; reason=${delegations.source}; agent=${agent.id}; request=turn:${turnKey}; ${delegationDetail(delegations)}`);
+          // v2.1.4: the turn completed while the session was waiting on work it started. Keep the
+          // summary so the 30s tick can deliver it once the wait is over — but only if this is
+          // still the session's current turn (a newer turn/close/archive during the awaits above
+          // already deleted the slot or bumped the epoch: never re-add it, never push twice).
+          if (!stopped && currentTurnEpoch(agent.id) === epoch) {
+            deferCompletion({ agent, requestId: `turn:${turnKey}`, label, preview, epoch, context });
+            log(`Deferred waiting-parent notification; reason=${delegations.source}; agent=${agent.id}; request=turn:${turnKey}`);
+          }
           return;
         }
       }
@@ -345,6 +404,43 @@ export default function contribute(server: PluginServerContext) {
     if (checking || stopped) return;
     checking = true;
     try {
+    // v2.1.4 QP-1/QP-2: deliver completions that were deferred while the session was waiting on
+    // work it started. One pass per tick, under the same `checking` mutex as the stall sweep.
+    if (pendingCompletions.size > 0) {
+      for (const [agentId, entry] of [...pendingCompletions.entries()]) {
+        if (stopped) break;
+        // A newer turn (epoch moved / watched again) makes the deferred completion obsolete.
+        if (currentTurnEpoch(agentId) !== entry.epoch || watched.has(agentId)) { pendingCompletions.delete(agentId); continue; }
+        const ref = entry.context.paseo.agents.ref(agentId);
+        // Archived/closed sessions are never notified. A live refresh is the most current
+        // snapshot; a refresh that throws is treated as a transient read failure (the daemon
+        // gives no documented "not found" code to tell apart from a hiccup) and the entry is
+        // kept for a later tick — the periodic prune below is the safety net for vanished sessions.
+        let snapshot = ref.current();
+        if (typeof ref.refresh === 'function') {
+          try { const refreshed = await ref.refresh(); if (refreshed?.agent) snapshot = refreshed.agent; } catch { /* transient: keep */ }
+        }
+        if (stopped) break;
+        if (currentTurnEpoch(agentId) !== entry.epoch || watched.has(agentId)) { pendingCompletions.delete(agentId); continue; }
+        if (snapshot?.archivedAt || snapshot?.status === 'closed') { pendingCompletions.delete(agentId); continue; }
+        // Still running without a new turn event: not a settled completion yet, look again next tick.
+        if (snapshot?.status === 'running' || snapshot?.status === 'initializing') continue;
+        const delegations = await hasPendingDelegations({
+          callerAgentId: agentId,
+          handle: ref,
+          listAgents: (options) => entry.context.paseo.agents.list(options),
+          log,
+        });
+        if (stopped) break;
+        if (currentTurnEpoch(agentId) !== entry.epoch || watched.has(agentId)) { pendingCompletions.delete(agentId); continue; }
+        if (delegations.pending) continue;
+        // Remove BEFORE notifying: the notify awaits host reads, and a re-entrant pass must
+        // never pick the same entry up twice.
+        pendingCompletions.delete(agentId);
+        await notifier.notify({ agent: entry.agent, request: { id: entry.requestId, kind: 'finished', label: entry.label, preview: entry.preview } });
+      }
+      if (stopped) return;
+    }
     // v2.1.2: the full timeline reconcile is the FALLBACK for watches whose live
     // subscription is not healthy; a healthy subscription delivers items itself.
     // Stall detection (tracker.check) still runs for every watch on every tick.
@@ -375,6 +471,22 @@ export default function contribute(server: PluginServerContext) {
       }
       void notifier.notify({ agent, request: { id: alert.key, kind: alert.kind, label: `${prefs.status === 'ready' ? prefs.values.stallMinutes : 20} 分钟`, preview: state.preview } });
     }
+    if (stopped) return;
+    // v2.1.4 QP-4: periodic release of state for sessions that no longer exist (see PRUNE_EVERY_TICKS).
+    pruneTickCounter += 1;
+    if (pruneTickCounter >= PRUNE_EVERY_TICKS) {
+      pruneTickCounter = 0;
+      const pruneContext = lastBootstrapContext;
+      if ((endedAgents.size > 0 || revisions.size > 0 || pendingCompletions.size > 0) && pruneContext) {
+        try {
+          const entries = await collectAllAgentPages((options) => pruneContext.paseo.agents.list(options));
+          if (!stopped) {
+            const removed = pruneMissingAgentState({ endedAgents, revisions, pendingCompletions }, new Set(entries.map(({ agent }) => agent.id)));
+            if (removed.length > 0) log(`Released state of vanished sessions; count=${removed.length}`);
+          }
+        } catch { /* A failed list is retried on the next prune cycle. */ }
+      }
+    }
     } catch { /* A settings/read error must not stop future observation ticks. */ }
     finally { checking = false; }
   }, 30000);
@@ -391,5 +503,9 @@ export default function contribute(server: PluginServerContext) {
     endedAgents.clear();
     revisions.clear();
     turnEpochs.clear();
+    // v2.1.4: a stopped plugin delivers nothing, deferred completions included.
+    pendingCompletions.clear();
+    lastBootstrapContext = null;
+    pruneTickCounter = 0;
   };
 }

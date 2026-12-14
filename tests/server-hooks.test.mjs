@@ -9,6 +9,7 @@ import { DEFAULT_PREFERENCES } from '../shared/preferences.ts';
 import {
   hasActiveLocalChildAgent, hasPendingDelegations, readParentWaitingOn,
 } from '../server/delegations.ts';
+import { pruneMissingAgentState } from '../server/state-prune.ts';
 
 const HOOKS = [
   'agent.turn.before',
@@ -1702,6 +1703,307 @@ test('turn key ⑥: two untracked null terminals prefer over-push to swallowing'
     // Distinct untracked events get instance-unique keys (epoch differs); neither is swallowed.
     assert.equal(h.sendCalls.length, 2);
     assert.notEqual(h.sendCalls[0].key, h.sendCalls[1].key);
+  } finally {
+    h.cleanup();
+  }
+});
+
+// ---- v2.1.4 QP-1/QP-2: deferred completion of a session that waits after its turn ended ----
+
+const deferredLog = (h, turn) => h.logs.some((l) => l.includes(`Deferred waiting-parent notification; reason=waiting-on; agent=main-1; request=turn:${turn}`));
+const turnKey = (turn) => `qp:finished:main-1:turn:${turn}`;
+
+test('v2.1.4: a completion suppressed by waitingOn is delivered once by the tick after the wait ends, with no new turn', async () => {
+  const { state, refs } = waitingOnRefs('main-1', 1);
+  const h = harness({
+    settings: readySettings(),
+    refs,
+    listAgents: async () => { assert.fail('a positive host count is authoritative; the list fallback must not run'); },
+  });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 0, 'nothing is pushed while the session waits');
+    assert.ok(deferredLog(h, 't1'), 'the suppressed completion is recorded as deferred');
+
+    // Still waiting: the tick keeps the entry and pushes nothing.
+    await h.tick();
+    assert.equal(h.sendCalls.length, 0);
+    assert.ok(deferredLog(h, 't1'));
+
+    // The wait ends without any new turn: the next tick delivers t1 exactly once.
+    state.waitingOn = 0;
+    await h.tick();
+    assert.equal(h.sendCalls.length, 1, 'the deferred completion is delivered once');
+    assert.equal(h.sendCalls[0].key, turnKey('t1'));
+    assert.equal(h.sendCalls[0].data.kind, 'finished');
+    assert.equal(h.sendCalls[0].open.agentId, 'main-1');
+    // The entry is gone: later ticks never repeat it.
+    await h.tick();
+    await h.tick();
+    assert.equal(h.sendCalls.length, 1, 'never pushed twice');
+    assert.equal(h.logs.filter((l) => l.includes('Delivered finished notification; agent=main-1; request=turn:t1')).length, 1);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('v2.1.4: the deferred completion carries the turn reply summary computed at turn end', async () => {
+  const { state, refs } = waitingOnRefs('main-1', 1);
+  refs['main-1'].refetch = async () => ({ entries: [{ turnId: 't1', item: { type: 'assistant_message', text: '后台任务全部完成，结果已汇总' } }] });
+  const h = harness({ settings: readySettings(), refs });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 0);
+    state.waitingOn = 0;
+    await h.tick();
+    assert.equal(h.sendCalls.length, 1);
+    assert.ok(h.sendCalls[0].body.includes('后台任务全部完成，结果已汇总'), 'the deferred push keeps the reply preview');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('v2.1.4: a new turn cancels the deferred completion at once; only the new turn is ever pushed', async () => {
+  const { state, refs } = waitingOnRefs('main-1', 1);
+  const h = harness({ settings: readySettings(), refs });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 0);
+    assert.ok(deferredLog(h, 't1'));
+
+    // The wait ends and a new turn starts: the old completion is obsolete the moment t2 begins.
+    state.waitingOn = 0;
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't2' });
+    await h.tick();
+    assert.equal(h.sendCalls.length, 0, 't1 is not pushed once t2 started');
+
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't2', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 1);
+    assert.equal(h.sendCalls[0].key, turnKey('t2'), 'only t2 is delivered');
+    await h.tick();
+    await h.tick();
+    assert.equal(h.sendCalls.length, 1, 't1 is never re-pushed in addition to t2');
+    assert.ok(!h.sendCalls.some((c) => c.key === turnKey('t1')));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('v2.1.4: a newer turn end that is deferred again replaces the previous deferred entry', async () => {
+  const { state, refs } = waitingOnRefs('main-1', 1);
+  const h = harness({ settings: readySettings(), refs });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't2' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't2', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 0);
+    assert.ok(deferredLog(h, 't2'));
+    // Both turns waited; once the wait ends only the newest one is delivered, exactly once.
+    state.waitingOn = 0;
+    await h.tick();
+    assert.deepEqual(h.sendCalls.map((c) => c.key), [turnKey('t2')]);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('v2.1.4: a turn whose epoch moved during the delegation check is never enqueued', async () => {
+  const gate = deferred();
+  const snapshot = () => ({ labels: {}, pendingPermissions: [], waitingOn: 1 });
+  const h = harness({
+    settings: readySettings(),
+    refs: { 'main-1': { current: snapshot, refresh: () => gate.promise } },
+  });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    // turn.after t1 parks inside its delegation check (the refresh gate).
+    const ending = h.hooks.get('agent.turn.after')({ agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } }, h.context);
+    await flush();
+    // A new turn starts while t1's check is in flight, then the check answers "still waiting".
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't2' });
+    gate.resolve({ agent: snapshot() });
+    await ending;
+    assert.equal(h.sendCalls.length, 0);
+    assert.ok(!deferredLog(h, 't1'), 'a completion that is no longer the current turn is not deferred');
+    await h.tick();
+    assert.equal(h.sendCalls.length, 0, 'and is therefore never pushed later');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('v2.1.4: archive, close and stop discard the deferred completion; nothing is pushed afterwards', async () => {
+  for (const action of ['agent.archive.after', 'agent.close.after', 'stop']) {
+    const { state, refs } = waitingOnRefs('main-1', 1);
+    const h = harness({ settings: readySettings(), refs });
+    try {
+      await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+      await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+      assert.equal(h.sendCalls.length, 0);
+      assert.ok(deferredLog(h, 't1'), `${action}: precondition, t1 is deferred`);
+      if (action === 'stop') h.dispose();
+      else await h.fire(action, { agent: agent('main-1'), archivedAt: '2026-12-14T00:00:00.000Z' });
+      state.waitingOn = 0;
+      await h.tick();
+      await h.tick();
+      assert.equal(h.sendCalls.length, 0, `${action}: the deferred completion is never pushed`);
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('v2.1.4: a deferred session whose snapshot turns archived or closed is dropped by the tick', async () => {
+  for (const marker of [{ archivedAt: '2026-12-14T00:00:00.000Z' }, { status: 'closed' }]) {
+    const snapshot = { labels: {}, pendingPermissions: [], waitingOn: 1, ...marker };
+    const h = harness({
+      settings: readySettings(),
+      refs: { 'main-1': { current: () => snapshot, refresh: async () => ({ agent: snapshot }) } },
+    });
+    try {
+      await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+      await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+      assert.equal(h.sendCalls.length, 0);
+      assert.ok(deferredLog(h, 't1'));
+      // Only the live refresh reports the archive/closure; the cached current() still says waiting.
+      const live = { ...snapshot, waitingOn: 0, archivedAt: marker.archivedAt ?? null, status: marker.status ?? 'idle' };
+      h.context.paseo.agents.ref = () => ({ current: () => ({ ...snapshot, waitingOn: 0 }), refresh: async () => ({ agent: live }) });
+      await h.tick();
+      assert.equal(h.sendCalls.length, 0, `${JSON.stringify(marker)}: never notified`);
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('v2.1.4: a deferred session that is running again without a new turn event is left for a later tick', async () => {
+  const waiting = { labels: {}, pendingPermissions: [], waitingOn: 1 };
+  const h = harness({ settings: readySettings(), refs: { 'main-1': { current: () => waiting, refresh: async () => ({ agent: waiting }) } } });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 0);
+    assert.ok(deferredLog(h, 't1'));
+    // The tick sees the wait over but the session running again (no turn.before seen yet).
+    const running = { labels: {}, pendingPermissions: [], waitingOn: 0, status: 'running' };
+    h.context.paseo.agents.ref = () => ({ current: () => running, refresh: async () => ({ agent: running }) });
+    await h.tick();
+    assert.equal(h.sendCalls.length, 0, 'a running session gets no completion push yet');
+    // It settles: the kept entry is delivered once.
+    const idle = { ...running, status: 'idle' };
+    h.context.paseo.agents.ref = () => ({ current: () => idle, refresh: async () => ({ agent: idle }) });
+    await h.tick();
+    assert.equal(h.sendCalls.length, 1, 'the entry was kept and delivered once the session settled');
+    assert.equal(h.sendCalls[0].key, turnKey('t1'));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('v2.1.4: the deferred queue holds at most 200 sessions and evicts the oldest first', async () => {
+  const refs = {};
+  const states = new Map();
+  for (let i = 1; i <= 201; i += 1) {
+    const id = `main-${i}`;
+    const { state, refs: r } = waitingOnRefs(id, 1);
+    states.set(id, state);
+    Object.assign(refs, r);
+  }
+  const h = harness({ settings: readySettings(), refs });
+  try {
+    for (let i = 1; i <= 201; i += 1) {
+      const id = `main-${i}`;
+      await h.fire('agent.turn.before', { agent: agent(id), turnId: 't1' });
+      await h.fire('agent.turn.after', { agent: agent(id), turnId: 't1', outcome: { kind: 'completed' } });
+    }
+    assert.equal(h.sendCalls.length, 0);
+    assert.equal(h.logs.filter((l) => l.includes('Deferred waiting-parent notification')).length, 201, 'every completion was deferred');
+    for (const state of states.values()) state.waitingOn = 0;
+    await h.tick();
+    assert.equal(h.sendCalls.length, 200, 'exactly the cap is delivered');
+    assert.ok(!h.sendCalls.some((c) => c.open.agentId === 'main-1'), 'the oldest entry (main-1) was evicted');
+    assert.ok(h.sendCalls.some((c) => c.open.agentId === 'main-201'), 'the newest entry survives');
+    assert.equal(new Set(h.sendCalls.map((c) => c.open.agentId)).size, 200, 'one push per surviving session');
+  } finally {
+    h.cleanup();
+  }
+});
+
+// ---- v2.1.4 QP-4: periodic release of state for sessions that no longer exist ----
+
+test('pruneMissingAgentState releases only the entries absent from the authoritative id set', () => {
+  const endedAgents = new Set(['gone-1', 'kept-1']);
+  const revisions = new Map([['gone-1', 3], ['kept-2', 1]]);
+  const pendingCompletions = new Map([['gone-2', {}], ['kept-1', {}]]);
+  const removed = pruneMissingAgentState({ endedAgents, revisions, pendingCompletions }, new Set(['kept-1', 'kept-2']));
+  assert.deepEqual([...endedAgents], ['kept-1']);
+  assert.deepEqual([...revisions.keys()], ['kept-2']);
+  assert.deepEqual([...pendingCompletions.keys()], ['kept-1']);
+  assert.deepEqual(removed.sort(), ['gone-1', 'gone-1', 'gone-2']);
+  // An empty daemon releases everything; an unchanged set releases nothing.
+  assert.deepEqual(pruneMissingAgentState({ endedAgents, revisions, pendingCompletions }, new Set()), ['kept-1', 'kept-2', 'kept-1']);
+  assert.deepEqual(pruneMissingAgentState({ endedAgents: new Set(), revisions: new Map(), pendingCompletions: new Map() }, new Set()), []);
+});
+
+test('v2.1.4: every 20th tick releases the state of deleted sessions and their deferred completions', async () => {
+  for (const vanished of [true, false]) {
+    const { state, refs } = waitingOnRefs('main-1', 1);
+    const listCalls = [];
+    const listAgents = async (options) => {
+      listCalls.push(options);
+      // The prune walk uses the plain discovery list (no includeBackground filter); the daemon
+      // still knows main-1 in the control run and has lost it in the vanished run.
+      return { entries: vanished ? [] : [listEntry('main-1', { status: 'idle' })], pageInfo: { hasMore: false, nextCursor: null } };
+    };
+    const h = harness({ settings: readySettings(), refs, listAgents });
+    try {
+      await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+      await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+      assert.equal(h.sendCalls.length, 0);
+      const listBefore = listCalls.length;
+      // 19 ticks: the prune counter has not wrapped yet, so no prune list walk happened.
+      for (let i = 0; i < 19; i += 1) await h.tick();
+      assert.equal(listCalls.length, listBefore, 'no list walk before the 20th tick');
+      // 20th tick: the periodic prune walks the agent list once.
+      await h.tick();
+      assert.equal(listCalls.length, listBefore + 1, 'exactly one prune walk on the 20th tick');
+      assert.equal(h.sendCalls.length, 0);
+      if (vanished) assert.ok(h.logs.some((l) => l.includes('Released state of vanished sessions; count=')), 'the vanished session state is released');
+      // The wait ends: a kept entry is delivered, a pruned one is gone.
+      state.waitingOn = 0;
+      await h.tick();
+      assert.equal(h.sendCalls.length, vanished ? 0 : 1, vanished ? 'a pruned deferred completion is never pushed' : 'the deferred completion survives the prune');
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('v2.1.4: a failed prune list walk is retried on the next cycle and never stops the tick', async () => {
+  const { state, refs } = waitingOnRefs('main-1', 1);
+  let fail = true;
+  const listCalls = [];
+  const listAgents = async (options) => {
+    listCalls.push(options);
+    if (fail) throw new Error('daemon offline');
+    return emptyPage;
+  };
+  const h = harness({ settings: readySettings(), refs, listAgents });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    for (let i = 0; i < 20; i += 1) await h.tick();
+    assert.ok(listCalls.length >= 2, 'the 20th tick attempted the prune walk despite the failing list');
+    assert.ok(!h.logs.some((l) => l.includes('Released state of vanished sessions')), 'nothing is released when the list fails');
+    // The failed cycle left the deferred entry intact: it is still deliverable.
+    state.waitingOn = 0;
+    await h.tick();
+    assert.equal(h.sendCalls.length, 1);
+    assert.equal(h.sendCalls[0].key, turnKey('t1'));
   } finally {
     h.cleanup();
   }

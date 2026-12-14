@@ -84,7 +84,7 @@ export function hasActiveLocalChildAgent(entries: readonly DelegationAgentEntry[
  * `waitingOn` count is authoritative: a positive count covers background tasks, PR monitors and
  * pending local and cross-host child sessions. Only when it is absent or zero does the plugin
  * fall back to every page of `paseo.agents.list()`; that catches a locally running child the host
- * count does not expose (for example one created with `notifyOnFinish: false`). Both reads fail
+ * count does not expose (a local child that is not counted in the host's `waitingOn`). Both reads fail
  * open: a failed snapshot read falls back to the cached snapshot, and a failed list simply stops
  * the fallback from suppressing the parent.
  */
