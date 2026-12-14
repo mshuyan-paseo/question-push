@@ -1,8 +1,9 @@
 /**
  * @getpaseo/plugin/client stand-in — canonical-v3 G2 core (v3-r2).
  *
- * PROVENANCE: export surface = the 30 runtime value exports of @getpaseo/plugin@0.20.3
- * dist/client/index.d.ts (verified by alignment-guard.mjs against the installed SDK).
+ * PROVENANCE: export surface = the 30 runtime value exports of @getpaseo/plugin/client
+ * dist/client/index.d.ts (verified on 0.20.3 and re-verified unchanged on 0.21.3 by
+ * alignment-guard.mjs against the installed SDK).
  * Shapes follow the SDK .d.ts contracts; host-runtime-dependent behavior is either
  * documented-minimal (empty collections, null snapshots, loading states) or recorded
  * and explicitly rejected with injection guidance — never a fabricated success.

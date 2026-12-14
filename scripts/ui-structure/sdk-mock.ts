@@ -3,9 +3,10 @@
  *
  * PROVENANCE: behavior mirrors @getpaseo/plugin@0.20.3 dist/{rpc,settings,attachments,icons}.js
  * VERBATIM (the root entry's dist JS is a real implementation, not a stub). The export
- * surface is exactly the 9 runtime value exports of dist/index.d.ts; `definePlugin`
- * (present in earlier drafts) does NOT exist in SDK 0.20.3 and was removed.
- * The alignment guard (alignment-guard.mjs) verifies this surface against the installed SDK.
+ * surface is exactly the 9 runtime value exports of dist/index.d.ts, re-verified unchanged
+ * on 0.21.3; `definePlugin` (present in earlier drafts) does NOT exist in the SDK and was
+ * removed. The alignment guard (alignment-guard.mjs) verifies this surface against the
+ * installed SDK.
  */
 import { z } from "zod";
 

@@ -8,6 +8,9 @@
  * components. If the host changes this semantics, re-verify against the installed host
  * web-ui bundle (R4 host-settings-card-evidence.txt method) and bump this header.
  * The G1 gate's exact host/SDK version alignment is the natural re-verification checkpoint.
+ * 0.21.3 upgrade: the export surface was re-verified against the installed SDK by
+ * alignment-guard.mjs (only ProjectIcon was added); the SettingsCard slot semantics above
+ * are carried over unchanged and re-exercised by the runtime structure tests.
  *
  * v3-r3 slot fidelity (R4-v3 B1; host bundle module 853/1565/1567, evidence
  * review/scratch-R4-v3/host-section-slots-evidence.txt + SettingsRow extraction):
@@ -131,6 +134,13 @@ export const SettingsAction = makeRowDouble("SettingsAction");
 
 export const Icon = "Icon";
 export const ProviderIcon = "ProviderIcon";
+/**
+ * Opaque host node like Icon/ProviderIcon: keeps its props (project/size/displayName/testID)
+ * in the rendered tree for structural assertions. Added for SDK 0.21.3 (ProjectIconProps:
+ * project: ProjectRef, size?, displayName?, testID?); icon fetching/lettered fallback is
+ * host behavior and is not simulated.
+ */
+export const ProjectIcon = "ProjectIcon";
 export const Loading = "Loading";
 export const Markdown = "Markdown";
 export const ScrollView = "ScrollView";

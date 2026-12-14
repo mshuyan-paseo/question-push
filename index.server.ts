@@ -1,9 +1,7 @@
 import type { PluginServerContext, PluginHookAgent, PluginHookContext } from '@getpaseo/plugin/server';
 import { randomUUID } from 'node:crypto';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { createNotifier, errorFingerprint, isMainAgent, type NotifyAgent } from './server/notify.ts';
-import { DelegationFirstSeen, hasPendingDelegations } from './server/delegations.ts';
+import { hasPendingDelegations, type PendingDelegations } from './server/delegations.ts';
 import { collectAllAgentPages } from './server/agents.ts';
 import { ActivityTracker } from './server/activity.ts';
 import { currentTurnItems } from './server/operations.ts';
@@ -12,20 +10,16 @@ import { notificationPreferences } from './shared/settings.ts';
 import { notificationAllowed } from './shared/preferences.ts';
 
 export default function contribute(server: PluginServerContext) {
-  // Only the delegation check still reads daemon state (finish-subscriptions.json, fail-open).
-  // Push delivery goes through server.notifications; no push tokens or server id are read.
-  const home = process.env.PASEO_HOME?.trim() || join(homedir(), '.paseo');
+  // Delegation suppression reads the official agent snapshot (`waitingOn`) and the public agent
+  // list; no daemon-private files are read. Push delivery goes through server.notifications; no
+  // push tokens or server id are read.
   const preferences = server.registerSettings(notificationPreferences);
   const log = (message: string) => console.log(`[question-push] ${message}`);
-  // The daemon's delegation records carry no time; the plugin keeps its own first-seen times next to its data.
-  const firstSeen = new DelegationFirstSeen(join(home, 'plugin-data', 'question-push', 'delegation-first-seen.json'), log);
-  /** Asks the host that runs a cross-host child about it; the temporary host client is released right after. */
-  const remoteChild = (paseo: PluginHookContext['paseo']) => typeof paseo.hosts?.client === 'function'
-    ? async (serverId: string, childId: string) => {
-      const host = await paseo.hosts.client(serverId);
-      try { return (await host.agents.ref(childId).refresh())?.agent ?? null; } finally { await host.dispose().catch(() => {}); }
-    }
-    : undefined;
+  // One suppression log shape for both call sites: the host count when it decided, otherwise the
+  // running local child ids that kept the parent suppressed.
+  const delegationDetail = (delegations: PendingDelegations): string => delegations.source === 'waiting-on'
+    ? `waitingOn=${delegations.waitingOn}`
+    : `children=${delegations.childIds.map((id) => id.slice(0, 8)).join(',')}`;
   const notifier = createNotifier({
     send: (input) => server.notifications.send(input),
     log,
@@ -271,18 +265,16 @@ export default function contribute(server: PluginServerContext) {
         } catch { /* A history-fetch problem must not prevent the completion alert. */ }
         if (stopped) return; // stop landed during the completion read (success or failure)
         const delegations = await hasPendingDelegations({
-          paseoHome: home,
           callerAgentId: agent.id,
+          handle: context.paseo.agents.ref(agent.id),
           listAgents: (options) => context.paseo.agents.list(options),
-          remoteChild: remoteChild(context.paseo),
-          firstSeen,
           log,
         });
-        // Stop landed during the delegation check: the in-flight check finishes its own internal
-        // writes, but the continuation adds no log, host read or notification.
+        // Stop landed during the delegation check: the in-flight check finishes its own host
+        // reads, but the continuation adds no log, host read or notification.
         if (stopped) return;
         if (delegations.pending) {
-          log(`Skipped waiting-parent notification; reason=${delegations.source}; agent=${agent.id}; request=turn:${turnKey}; children=${delegations.childIds.map((id) => id.slice(0, 8)).join(',')}`);
+          log(`Skipped waiting-parent notification; reason=${delegations.source}; agent=${agent.id}; request=turn:${turnKey}; ${delegationDetail(delegations)}`);
           return;
         }
       }
@@ -309,15 +301,13 @@ export default function contribute(server: PluginServerContext) {
       const agent = state?.agent;
       if (!state || !agent) continue;
       const delegations = await hasPendingDelegations({
-        paseoHome: home,
         callerAgentId: agent.id,
+        handle: state.context.paseo.agents.ref(agent.id),
         listAgents: (options) => state.context.paseo.agents.list(options),
-        remoteChild: remoteChild(state.context.paseo),
-        firstSeen,
         log,
       });
       if (delegations.pending) {
-        log(`Skipped waiting-parent stall alert; reason=${delegations.source}; agent=${agent.id}; children=${delegations.childIds.map((id) => id.slice(0, 8)).join(',')}`);
+        log(`Skipped waiting-parent stall alert; reason=${delegations.source}; agent=${agent.id}; ${delegationDetail(delegations)}`);
         tracker.observe(alert.agentId, Date.now());
         continue;
       }

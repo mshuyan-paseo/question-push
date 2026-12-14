@@ -74,6 +74,10 @@ export function createNotifier(options: {
   };
   return {
     async notify(event: NotifyEvent) {
+      // The plugin's own single-event dedup, independent of the host's per-agent 60-second `key`
+      // window. Any final outcome, including a focused suppression (which leaves the host key
+      // unused), marks the event handled: the same turn must not be pushed later just because the
+      // user stopped looking at the session. `remember` below runs for every final outcome.
       const dedupKey = `${event.agent.id}:${event.request.id}`;
       if (stopped || !event.agent.workspaceId || handled.has(dedupKey) || inFlight.has(dedupKey)) return;
       if (!isMainAgent(event.agent)) {
@@ -107,10 +111,13 @@ export function createNotifier(options: {
           return options.send(input);
         });
         // Every outcome is final: deduplicated/rate_limited are logged, never retried, and a
-        // failed repeat is not attempted again either.
+        // failed repeat is not attempted again either. A focused suppression is final for this
+        // event too, even though it consumes no host dedup key.
         remember(dedupKey);
         if (result.status === 'sent') {
           options.log(`Delivered ${kind} notification; agent=${event.agent.id}; request=${event.request.id}`);
+        } else if (result.status === 'suppressed') {
+          options.log(`Notification suppressed; reason=${result.reason}; kind=${kind}; agent=${event.agent.id}; request=${event.request.id}`);
         } else {
           options.log(`Notification ${result.status}; kind=${kind}; agent=${event.agent.id}; request=${event.request.id}`);
         }

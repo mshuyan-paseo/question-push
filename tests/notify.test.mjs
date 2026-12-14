@@ -126,6 +126,17 @@ test('rate_limited result is logged without retry bombardment', async () => {
   assert.ok(probe.logs.some((l) => l.includes('Notification rate_limited')));
 });
 
+test('focused suppression is logged with its reason and the event is not retried later', async () => {
+  const probe = notifierProbe({ result: { status: 'suppressed', reason: 'focused' } });
+  const event = { agent: mainAgent(), request: { id: 'turn:1000:1', kind: 'finished', preview: 'done' } };
+  await probe.notifier.notify(event);
+  // The host leaves its dedup key free for a suppression, but the plugin's own single-event
+  // dedup has already handled this turn: a second delivery must not reach send().
+  await probe.notifier.notify(event);
+  assert.equal(probe.sent.length, 1);
+  assert.ok(probe.logs.some((l) => l.includes('Notification suppressed; reason=focused; kind=finished; agent=main-agent; request=turn:1000:1')));
+});
+
 test('a send that throws is repeated once after a pause and then delivered exactly once', async () => {
   // The first attempt hits a channel that is reconnecting; the single repeat goes through.
   const probe = notifierProbe({ throwOnSend: (count) => count === 1 });
