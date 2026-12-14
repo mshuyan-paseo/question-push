@@ -15,8 +15,13 @@ const HOOKS = [
   'agent.permission.before',
   'agent.permission.after',
   'agent.close.after',
+  'agent.archive.after',
   'agent.turn.after',
 ];
+
+// v2.1.2: the delegation check no longer requests archived agents; `filter.includeBackground`
+// is the marker that distinguishes its list calls from the filter-less bootstrap discovery.
+const isDelegationList = (options) => options?.filter?.includeBackground === true;
 
 const MINUTE = 60000;
 const readySettings = () => ({ status: 'ready', revision: 'r1', values: { ...DEFAULT_PREFERENCES } });
@@ -111,11 +116,14 @@ function harness(options = {}) {
           const handle = {
             current: behavior.current ?? (() => ({ labels: {}, pendingPermissions: [] })),
             timeline: {
-              subscribe() {
-                const record = { id, active: true };
+              subscribe(observer) {
+                const record = { id, active: true, observer: observer ?? null };
                 subscriptions.push(record);
                 const unsubscribe = () => { record.active = false; };
-                unsubscribe.ready = Promise.resolve();
+                // v2.1.2 subscription health: a failing subscription never becomes ready.
+                unsubscribe.ready = behavior.subscribeFails
+                  ? Promise.reject(new Error('subscription unavailable'))
+                  : Promise.resolve();
                 return unsubscribe;
               },
               refetch: async (opts) => {
@@ -154,6 +162,12 @@ function harness(options = {}) {
       const result = hooks.get(name)(payload, context);
       assert.ok(result instanceof Promise, `${name} handler must return a Promise`);
       await result;
+    },
+    /** Deliver one timeline event to the live subscription of `id` (v2.1.2 health tracking). */
+    emitTimeline(id, event) {
+      const record = subscriptions.find((s) => s.id === id && s.active);
+      assert.ok(record?.observer, `no live subscription for ${id}`);
+      record.observer({ event });
     },
     cleanup() {
       disposeOnce();
@@ -273,7 +287,7 @@ test('completed turn is suppressed by the host waitingOn count and delivers once
     assert.equal(h.sendCalls.length, 0);
     assert.ok(h.logs.some((l) => l.includes('Skipped waiting-parent notification; reason=waiting-on; agent=main-1; request=turn:t1; waitingOn=1')));
     // A positive host count is authoritative; the local list fallback must not be consulted.
-    assert.equal(listCalls.filter((options) => options?.filter?.includeArchived === true).length, 0);
+    assert.equal(listCalls.filter(isDelegationList).length, 0);
 
     state.waitingOn = 0;
     await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't2' });
@@ -848,41 +862,117 @@ test('a turn-end continuation whose identity refresh lands after stop performs n
 // file write, log line or notification. Waits are gated with deferreds and the delegation list
 // call is awaited with a bounded condition flush, never a fixed sleep.
 
-test('stop during the turn-end final reconcile wait performs no host read, file write or notification', async () => {
-  let gate = null;
-  const listCalls = [];
-  const h = harness({
-    settings: readySettings(),
-    listAgents: async (options) => { listCalls.push(options); return emptyPage; },
-    refs: { 'main-1': { refetch: () => (gate ? gate.promise : Promise.resolve({ entries: [] })) } },
-  });
+test('v2.1.2: a completed turn performs no final reconcile before its completion read', async () => {
+  // The old turn-end `await reconcile(id, true)` fed a watch that was stopped right
+  // afterwards, so its host read was consumed by nobody. Now the only reads are the
+  // subscription-ready reconcile (#1) and the completion's own newest-whole-turn page (#2).
+  const h = harness({ settings: readySettings() });
   try {
     await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
-    await flush(); // the subscription-ready reconcile settles (refetch #1)
-    assert.equal(h.refetchCalls.length, 1);
-    gate = deferred(); // only turn.after's final reconcile waits on this gate
-    const pending = h.hooks.get('agent.turn.after')(
-      { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } },
-      h.context,
-    );
-    for (let i = 0; i < 100 && h.refetchCalls.length < 2; i += 1) await flush();
-    assert.equal(h.refetchCalls.length, 2); // the hook is waiting inside the final reconcile
-    const delegationLists = () => listCalls.filter((o) => o?.filter?.includeArchived === true).length;
-    const before = { refetch: h.refetchCalls.length, lists: delegationLists(), logs: h.logs.length, files: treeSnapshot(h.home) };
-    h.dispose();
-    gate.resolve({ entries: [] });
-    await pending;
     await flush();
-    assert.equal(h.refetchCalls.length, before.refetch); // no completion read after stop
-    assert.equal(delegationLists(), before.lists); // no delegation list after stop
-    assert.deepEqual(treeSnapshot(h.home), before.files); // no file write at all
-    assert.equal(h.logs.length, before.logs); // no Skipped log
-    assert.equal(h.sendCalls.length, 0);
+    assert.equal(h.refetchCalls.length, 1);
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    await flush();
+    assert.equal(h.refetchCalls.length, 2);
     assert.equal(h.subscriptions.filter((s) => s.active).length, 0);
   } finally {
     h.cleanup();
   }
 });
+
+test('v2.1.2: the timer reconciles only watches whose live subscription is not healthy', async () => {
+  const h = harness({
+    settings: readySettings(),
+    refs: {
+      // healthy-1: a normal subscription (ready resolves); unhealthy-1: never becomes ready.
+      'unhealthy-1': { subscribeFails: true },
+    },
+  });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('healthy-1'), turnId: 't1' });
+    await h.fire('agent.turn.before', { agent: agent('unhealthy-1'), turnId: 't2' });
+    await flush();
+    // The healthy watch reconciles once when its subscription becomes ready; the degraded
+    // one never does (ready rejected), so the timer is its only fallback.
+    const count = (id) => h.refetchCalls.filter((c) => c.id === id).length;
+    assert.ok(count('healthy-1') >= 1);
+    assert.equal(count('unhealthy-1'), 0);
+    const before = { healthy: count('healthy-1'), unhealthy: count('unhealthy-1') };
+    await h.tick();
+    assert.equal(count('healthy-1'), before.healthy); // healthy: no timer reconcile
+    assert.equal(count('unhealthy-1'), before.unhealthy + 1); // degraded: fallback reconcile
+
+    // A live subscription error degrades a healthy watch until subscription_restored.
+    h.emitTimeline('healthy-1', { type: 'error' });
+    await h.tick();
+    assert.equal(count('healthy-1'), before.healthy + 1);
+    h.emitTimeline('healthy-1', { type: 'subscription_restored' }); // triggers one reconcile
+    await flush();
+    const restored = count('healthy-1');
+    await h.tick();
+    assert.equal(count('healthy-1'), restored); // healthy again: no timer reconcile
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('v2.1.2: stop during the stall-alert delegation check logs nothing and pushes nothing', async () => {
+  const gate = deferred();
+  const h = harness({
+    settings: readySettings(),
+    listAgents: async (options) => (isDelegationList(options) ? gate.promise : emptyPage),
+  });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    h.advance(21 * MINUTE);
+    const tick = h.tick();
+    for (let i = 0; i < 10; i += 1) await flush(); // the tick is now parked on the gated list
+    const logsBefore = h.logs.length;
+    h.dispose();
+    gate.resolve(emptyPage);
+    await tick;
+    assert.equal(h.sendCalls.length, 0);
+    assert.equal(h.logs.length, logsBefore);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('v2.1.2: agent.archive.after releases the watch and the per-agent maps', async () => {
+  const h = harness({ settings: readySettings() });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    assert.equal(h.subscriptions.filter((s) => s.id === 'main-1' && s.active).length, 1);
+    await h.fire('agent.archive.after', { agent: agent('main-1'), archivedAt: '2026-11-05T00:00:00.000Z' });
+    assert.equal(h.subscriptions.filter((s) => s.active).length, 0);
+    // A later turn on the same (reopened) session starts clean: exactly one watch.
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't2' });
+    assert.equal(h.subscriptions.filter((s) => s.id === 'main-1' && s.active).length, 1);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('v2.1.2: close.after keeps the closed marker that blocks a stale bootstrap snapshot', async () => {
+  // bootstrap's list is in flight while close lands; the stale `running` snapshot must
+  // not re-watch the just-closed agent (the endedAgents/revisions race guard).
+  const gate = deferred();
+  const h = harness({
+    settings: readySettings(),
+    listAgents: async () => gate.promise,
+  });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.close.after', { agent: agent('main-1') });
+    assert.equal(h.subscriptions.filter((s) => s.active).length, 0);
+    gate.resolve({ entries: [listEntry('main-1', { status: 'running' })], pageInfo: { hasMore: false, nextCursor: null } });
+    for (let i = 0; i < 10; i += 1) await flush();
+    assert.equal(h.subscriptions.filter((s) => s.active).length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
 
 for (const [mode, settle] of [
   ['success', (gate) => gate.resolve({ entries: [] })],
@@ -898,7 +988,7 @@ for (const [mode, settle] of [
       refs: {
         'main-1': {
           // #1 subscription-ready reconcile, #2 final reconcile, #3 the completion read.
-          refetch: () => { refetchCount += 1; return refetchCount === 3 ? gate.promise : Promise.resolve({ entries: [] }); },
+          refetch: () => { refetchCount += 1; return refetchCount === 2 ? gate.promise : Promise.resolve({ entries: [] }); },
         },
       },
     });
@@ -909,15 +999,15 @@ for (const [mode, settle] of [
         { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } },
         h.context,
       );
-      for (let i = 0; i < 100 && h.refetchCalls.length < 3; i += 1) await flush();
-      assert.equal(h.refetchCalls.length, 3); // the hook is waiting inside the completion read
-      const delegationLists = () => listCalls.filter((o) => o?.filter?.includeArchived === true).length;
+      for (let i = 0; i < 100 && h.refetchCalls.length < 2; i += 1) await flush();
+      assert.equal(h.refetchCalls.length, 2); // the hook is waiting inside the completion read (no final reconcile any more)
+      const delegationLists = () => listCalls.filter(isDelegationList).length;
       const before = { lists: delegationLists(), logs: h.logs.length, files: treeSnapshot(h.home) };
       h.dispose();
       settle(gate);
       await pending;
       await flush();
-      assert.equal(h.refetchCalls.length, 3); // no further host read
+      assert.equal(h.refetchCalls.length, 2); // no further host read
       assert.equal(delegationLists(), before.lists); // the delegation check never starts
       assert.deepEqual(treeSnapshot(h.home), before.files); // no file write at all
       assert.equal(h.logs.length, before.logs); // no Skipped log
@@ -935,8 +1025,8 @@ test('stop during the turn-end delegation check logs nothing and delivers nothin
     settings: readySettings(),
     listAgents: async (options) => {
       listCalls.push(options);
-      // Bootstrap discovery resolves; the delegation check (includeArchived) waits on the gate.
-      return options?.filter?.includeArchived === true ? gate.promise : emptyPage;
+      // Bootstrap discovery resolves; the delegation check (includeBackground) waits on the gate.
+      return isDelegationList(options) ? gate.promise : emptyPage;
     },
   });
   try {
@@ -948,7 +1038,7 @@ test('stop during the turn-end delegation check logs nothing and delivers nothin
     );
     // The cached snapshot has no waitingOn, so the check reaches its local list fallback; flush
     // until that gated call is observed (bounded condition wait, not a fixed sleep).
-    const delegationListed = () => listCalls.some((o) => o?.filter?.includeArchived === true);
+    const delegationListed = () => listCalls.some(isDelegationList);
     for (let i = 0; i < 2000 && !delegationListed(); i += 1) await flush();
     assert.ok(delegationListed(), 'the delegation check must reach its gated list call');
     const before = { logs: h.logs.length, refetch: h.refetchCalls.length, lists: listCalls.length };
@@ -1112,7 +1202,7 @@ test('a running background child without a record still suppresses the parent co
   }
 });
 
-test('the delegation check asks for archived and background agents on every list page', async () => {
+test('the delegation check asks for background agents but never archived ones, on every list page', async () => {
   const requests = [];
   await hasPendingDelegations({
     callerAgentId: 'main-1',
@@ -1125,9 +1215,24 @@ test('the delegation check asks for archived and background agents on every list
   });
   assert.equal(requests.length, 2);
   for (const options of requests) {
-    assert.equal(options.filter?.includeArchived, true);
+    // v2.1.2: archived children are never active local children, so requesting them
+    // (up to 10,000 records per check) only to discard them was pure overhead.
+    assert.equal(options.filter?.includeArchived, undefined);
     assert.equal(options.filter?.includeBackground, true);
   }
+});
+
+test('v2.1.2: an archived local child never suppresses the parent even when a stale snapshot lists it', async () => {
+  // The daemon honours the filter, so this models a host that returns the archived
+  // record anyway: the isActiveLocalChild guard must still reject it.
+  const pending = await hasPendingDelegations({
+    callerAgentId: 'main-1',
+    listAgents: async () => ({
+      entries: [listEntry('child-archived', { archivedAt: '2026-11-05T00:00:00.000Z', status: 'running', labels: { 'paseo.parent-agent-id': 'main-1' } })],
+      pageInfo: { hasMore: false, nextCursor: null },
+    }),
+  });
+  assert.equal(pending.pending, false);
 });
 
 // A4-F1 (deep-audit-r6 group4 §4, C3): the daemon dispatches notification hooks

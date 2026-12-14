@@ -1,18 +1,18 @@
 # Upgrade compatibility
 
-The notification plugin supports Paseo `>=0.21.3`. v2.0.0 is a breaking upgrade: delivery moved from direct Expo push to the official `server.notifications.send()` channel, and question/approval pushes were removed because the native `agentPermission` notification covers them. The plugin no longer reads any daemon-private state file: neither `push-tokens.json`, nor the daemon `server-id` file, nor the former delegation files.
+The notification plugin supports Paseo `>=0.21.2`. v2.0.0 is a breaking upgrade: delivery moved from direct Expo push to the official `server.notifications.send()` channel, and question/approval pushes were removed because the native `agentPermission` notification covers them. The plugin no longer reads any daemon-private state file: neither `push-tokens.json`, nor the daemon `server-id` file, nor the former delegation files.
 
 The supported notification types are intentionally limited to completed turns (`finished`), failures (`error`), and stalled turns (`stalled`). The notifier rejects every other kind at its final delivery boundary, so a future lifecycle hook cannot silently reintroduce removed categories. The settings schema (version 3) drops the `questions` and `approvals` toggles during migration.
 
 Main-session-only delivery is enforced at three layers:
 
 1. Lifecycle hooks filter `parentAgentId` (the daemon derives it from the `paseo.parent-agent-id` label).
-2. Hook events are cross-checked against the current agent snapshot's labels (`paseo.parent-agent-id`, `paseo.parent-server-id`, the role labels `dsh-orchestrator.role` and `role`), with a `refresh()` fallback when the snapshot is not cached. `cross-host-orchestrator.role` is no longer read: no plugin writes it.
+2. Hook events are cross-checked against the current agent snapshot's labels (`paseo.parent-agent-id`, `paseo.parent-server-id`, the role labels `dsh-orchestrator.role`, `role` and `orchestrator.role`), with a `refresh()` fallback when the snapshot is not cached. `cross-host-orchestrator.role` is not read: no plugin writes it (`orchestrator.role` is the key cross-host-orchestrator writes on its remote workers).
 3. Background helper agents are excluded.
 
 The former structured subagent-request check was removed together with permission pushes: provider subagent requests no longer reach any plugin delivery path, because the plugin only constructs `finished`/`error`/`stalled` requests itself.
 
-Delegation suppression uses the official `PaseoAgent.waitingOn` snapshot instead of any daemon-private file: the plugin refreshes the parent through `paseo.agents.ref(id).refresh()` and suppresses completion and stall alerts while `waitingOn > 0`. That single host count covers background tasks, PR monitors, and pending local and cross-host child sessions. If the refresh throws, the plugin logs the failure (without content) and falls back to the cached `current()` snapshot, so an RPC hiccup never blocks a normal completion alert. Only when `waitingOn` is absent or zero does it fall back to every page of `paseo.agents.list()` with `filter.includeArchived` and `filter.includeBackground` set; that catches a locally running child the host count does not expose (for example one created with `notifyOnFinish: false`). Both reads fail open: a failed list stops the fallback from suppressing the parent. The plugin reads no `finish-subscriptions.json`, keeps no first-seen state, opens no cross-host client, and maintains no private delegation data.
+Delegation suppression uses the official `PaseoAgent.waitingOn` snapshot instead of any daemon-private file: the plugin refreshes the parent through `paseo.agents.ref(id).refresh()` and suppresses completion and stall alerts while `waitingOn > 0`. That single host count covers background tasks, PR monitors, and pending local and cross-host child sessions. If the refresh throws, the plugin logs the failure (without content) and falls back to the cached `current()` snapshot, so an RPC hiccup never blocks a normal completion alert. Only when `waitingOn` is absent or zero does it fall back to every page of `paseo.agents.list()` with `filter.includeBackground` set; that catches a locally running child the host count does not expose (for example one created with `notifyOnFinish: false`). Archived children are not requested: an archived child is never an active local child, so since v2.1.2 the check no longer pulls up to 10,000 archived records only to discard them. Both reads fail open: a failed list stops the fallback from suppressing the parent. The plugin reads no `finish-subscriptions.json`, keeps no first-seen state, opens no cross-host client, and maintains no private delegation data.
 
 Completion previews follow the official turn-read pattern: `timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true })`, keeping only entries whose `turnId` equals the hook's `turnId`. When a newer turn started before the read, the completion alert falls back to its generic body instead of misattributing another turn's reply.
 
@@ -20,7 +20,7 @@ Notification keys combine event kind, agent id, and the turn/incident/error fing
 
 Run this checklist after every Paseo or plugin dependency upgrade:
 
-1. Update `@getpaseo/plugin` in `package.json` to the installed client version (`>=0.21.3`).
+1. Update `@getpaseo/plugin` in `package.json` to the installed client version (`>=0.21.2`).
 2. Run `npm install`.
 3. Run `npm run typecheck`.
 4. Run `npm test`.

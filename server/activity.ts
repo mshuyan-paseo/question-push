@@ -13,7 +13,6 @@ export class ActivityTracker {
     this.states.set(agentId, { generation, lastOutput: now, pending: new Set(), stalled: false, incidents: 0 });
     return String(generation);
   }
-  key(agentId: string) { return this.states.get(agentId)?.generation.toString(); }
   has(agentId: string) { return this.states.has(agentId); }
   pause(agentId: string, requestId: string) { this.states.get(agentId)?.pending.add(requestId); }
   resume(agentId: string, requestId: string, now: number) {

@@ -34,7 +34,8 @@ export default function contribute(server: PluginServerContext) {
   };
   const removePreferencesListener = preferences.subscribe(updateThreshold);
   void preferences.read().then(updateThreshold).catch(() => {});
-  const watched = new Map<string, { agent: NotifyAgent; context: PluginHookContext; unsubscribe: () => void; lastOutput: string; preview: string; historySignature: string; polling: boolean }>();
+  type WatchedState = { agent: NotifyAgent; context: PluginHookContext; unsubscribe: () => void; lastOutput: string; preview: string; historySignature: string; polling: boolean; subscriptionHealthy: boolean };
+  const watched = new Map<string, WatchedState>();
   // Notification dedup keys align with the host's turn identity instead of any shared state
   // written by other hooks (A4-F1 rework, main-control approved rule):
   // - a non-null event.turnId IS the host's turn identity (lifecycle.d.ts:164-168 reads turns by
@@ -44,10 +45,11 @@ export default function contribute(server: PluginServerContext) {
   //   turnId and is correctly deduped against that turn's own notification;
   // - with neither available, an instance-unique key (nonce + synchronous epoch) prefers
   //   over-push to swallowing. The plugin does not promise stronger uniqueness than the host.
-  // INSTANCE_NONCE is generated once per contribute(); lastStartedTurnId is written only at the
-  // turn.before synchronous entry, never deleted on close (a late null terminal still attributes
-  // to the just-settled turn), and cleared on stop. Its growth is the same accepted Q-L2 tradeoff
-  // as endedAgents (tens of bytes per session).
+  // INSTANCE_NONCE is generated once per contribute(). v2.1.2: every per-agent map below
+  // (lastStartedTurnId, endedAgents, revisions, turnEpochs) is released by forgetAgent() on
+  // agent.close.after / agent.archive.after so a long-running daemon no longer grows them
+  // without bound. A null terminal that lands AFTER its close loses the turnId attribution
+  // and falls back to the nonce key (over-push, never swallowing) — the accepted trade-off.
   const INSTANCE_NONCE = randomUUID();
   const lastStartedTurnId = new Map<string, string>();
   const endedAgents = new Set<string>();
@@ -58,7 +60,8 @@ export default function contribute(server: PluginServerContext) {
   // newer turn event already replaced the state. Each turn-lifecycle event bumps a per-agent
   // epoch synchronously at entry (before any await); permission events capture the current epoch;
   // every continuation re-checks it after the identity await so a stale landing never kills,
-  // resurrects or pollutes the state owned by a newer turn.
+  // resurrects or pollutes the state owned by a newer turn. A continuation that raced with
+  // forgetAgent() sees epoch 0 (never its own), i.e. it is treated as stale — the safe direction.
   const turnEpochs = new Map<string, number>();
   const bumpTurnEpoch = (id: string): number => {
     const epoch = (turnEpochs.get(id) ?? 0) + 1;
@@ -66,6 +69,22 @@ export default function contribute(server: PluginServerContext) {
     return epoch;
   };
   const currentTurnEpoch = (id: string): number => turnEpochs.get(id) ?? 0;
+  const forgetAgent = (id: string) => {
+    lastStartedTurnId.delete(id);
+    endedAgents.delete(id);
+    revisions.delete(id);
+    turnEpochs.delete(id);
+  };
+  // close.after is NOT terminal (a session may reopen), so its endedAgents marker and
+  // revision bump must survive a bootstrap list that is still in flight: both are the
+  // guards that stop a stale `running` snapshot from re-watching a just-closed agent.
+  // They are released by the next turn.before, by archive.after (forgetAgent), and by
+  // the pruning below after every successful bootstrap list, so they stay bounded by the
+  // set of sessions that currently exist on the daemon.
+  const forgetClosedTurnState = (id: string) => {
+    lastStartedTurnId.delete(id);
+    turnEpochs.delete(id);
+  };
   const resolveIdentity = async (agent: PluginHookAgent, context: PluginHookContext): Promise<NotifyAgent> => {
     const handle = context.paseo.agents.ref(agent.id);
     const sync: NotifyAgent = { ...agent, labels: handle.current()?.labels ?? null };
@@ -132,20 +151,33 @@ export default function contribute(server: PluginServerContext) {
     stopWatching(agent.id);
     // The stall watchdog still needs its per-turn generation; notification keys no longer use it.
     tracker.start(agent.id, Date.now());
+    // v2.1.2 subscription health: the 30s timer only performs its full reconcile for a watch
+    // whose live timeline subscription is NOT healthy (never became ready, errored, or is
+    // waiting for subscription_restored). A healthy subscription delivers every item itself,
+    // so re-reading the timeline for it on each tick was pure host load.
+    const state: WatchedState = { agent, context, unsubscribe: null as unknown as () => void, lastOutput: '', preview: '', historySignature: '', polling: false, subscriptionHealthy: false };
     const unsubscribe = context.paseo.agents.ref(agent.id).timeline.subscribe(({ event }) => {
-      const state = watched.get(agent.id);
-      if (event.type === 'error') { tracker.pause(agent.id, '@observation'); return; }
-      if (event.type === 'subscription_restored') { void reconcile(agent.id); return; }
-      if (!state || event.type !== 'timeline' || event.item.type === 'plugin') return;
+      const current = watched.get(agent.id);
+      if (event.type === 'error') { if (current) current.subscriptionHealthy = false; tracker.pause(agent.id, '@observation'); return; }
+      if (event.type === 'subscription_restored') {
+        if (watched.get(agent.id) === current && current) current.subscriptionHealthy = true;
+        void reconcile(agent.id); return;
+      }
+      if (!current || event.type !== 'timeline' || event.item.type === 'plugin') return;
       const signature = JSON.stringify(event.item);
-      if (signature === state.lastOutput) return;
-      state.lastOutput = signature;
-      state.preview = latestOutput([event.item]) || state.preview;
+      if (signature === current.lastOutput) return;
+      current.lastOutput = signature;
+      current.preview = latestOutput([event.item]) || current.preview;
       tracker.observe(agent.id, Date.now());
     });
-    watched.set(agent.id, { agent, context, unsubscribe, lastOutput: '', preview: '', historySignature: '', polling: false });
-    void unsubscribe.ready.then(() => reconcile(agent.id)).catch(() => {
-      if (watched.get(agent.id)?.unsubscribe === unsubscribe) tracker.pause(agent.id, '@observation');
+    state.unsubscribe = unsubscribe;
+    watched.set(agent.id, state);
+    void unsubscribe.ready.then(() => {
+      if (watched.get(agent.id) !== state) return;
+      state.subscriptionHealthy = true;
+      return reconcile(agent.id);
+    }).catch(() => {
+      if (watched.get(agent.id) === state) tracker.pause(agent.id, '@observation');
       log(`Output observation unavailable; agent=${agent.id}`);
     });
   };
@@ -162,6 +194,12 @@ export default function contribute(server: PluginServerContext) {
         watch(descriptor, context);
         for (const request of agent.pendingPermissions) tracker.pause(agent.id, request.id);
       }
+      // v2.1.2 bounded memory: a complete list is the authoritative set of sessions that
+      // still exist, so markers for deleted sessions are released here. Markers of
+      // closed-but-existing sessions survive until their next turn or archive.
+      const existing = new Set(entries.map(({ agent }) => agent.id));
+      for (const id of endedAgents) if (!existing.has(id)) endedAgents.delete(id);
+      for (const id of revisions.keys()) if (!existing.has(id)) revisions.delete(id);
     }).catch(() => { initialized = false; });
   };
   // Every hook re-checks stopped after its identity await: a refresh that lands after stop must
@@ -210,10 +248,22 @@ export default function contribute(server: PluginServerContext) {
       if (stopped || !isMainAgent(agent)) return;
       changed(agent.id);
       // A reopened turn (or any newer turn event) already owns the state: a late close
-      // must not end the agent or stop its watch. lastStartedTurnId is deliberately kept:
-      // a late null terminal still attributes to the just-settled turn.
+      // must not end the agent or stop its watch.
       if (currentTurnEpoch(agent.id) !== epoch) return;
-      endedAgents.add(agent.id); stopWatching(agent.id);
+      endedAgents.add(agent.id);
+      stopWatching(agent.id);
+      // v2.1.2: the turn attribution and epoch of a closed session are dead state
+      // (a late null terminal then falls back to the nonce key: over-push, never
+      // swallowing). endedAgents/revisions stay until the next turn or archive.
+      forgetClosedTurnState(agent.id);
+    }),
+    server.addHook('agent.archive.after', async (event, context) => {
+      // An archived session is never observed again: drop its watch and per-agent
+      // state so long-running daemons do not accumulate entries for dead sessions.
+      const agent = await resolveIdentity(event.agent, context);
+      if (stopped || !isMainAgent(agent)) return;
+      stopWatching(agent.id);
+      forgetAgent(agent.id);
     }),
     server.addHook('agent.turn.after', async (event, context) => {
       const epoch = bumpTurnEpoch(event.agent.id);
@@ -238,13 +288,10 @@ export default function contribute(server: PluginServerContext) {
         if (isCurrentEpoch) stopWatching(agent.id);
         return;
       }
-      await reconcile(agent.id, true);
-      // Stop may land during this wait; the continuation must not start any further host read,
-      // file write, log line or notification.
-      if (stopped) return;
-      // Re-check the epoch after the reconcile wait: a newer turn.before may have landed
-      // during it. The completion/failure notification below still goes out (turnId-filtered),
-      // but the new turn's watch must survive.
+      // v2.1.2: no final reconcile here. Its preview/signature/tracker updates were
+      // consumed by nobody — the watch is stopped right below when this is still the
+      // current turn, and the completion alert reads its own newest-whole-turn page.
+      // Removing the await also removes a stop/checkpoint window at every turn end.
       if (currentTurnEpoch(agent.id) === epoch && watched.get(agent.id) === endingState) stopWatching(agent.id);
       let label = '';
       let preview = '';
@@ -293,7 +340,11 @@ export default function contribute(server: PluginServerContext) {
     if (checking || stopped) return;
     checking = true;
     try {
-    await Promise.all([...watched.keys()].map(id => reconcile(id)));
+    // v2.1.2: the full timeline reconcile is the FALLBACK for watches whose live
+    // subscription is not healthy; a healthy subscription delivers items itself.
+    // Stall detection (tracker.check) still runs for every watch on every tick.
+    await Promise.all([...watched.entries()].filter(([, state]) => !state.subscriptionHealthy).map(([id]) => reconcile(id)));
+    if (stopped) return;
     const prefs = await preferences.read();
     const enabled = prefs.status === 'ready' && prefs.values.enabled && prefs.values.stalled;
     for (const alert of tracker.check(Date.now(), enabled)) {
@@ -306,6 +357,8 @@ export default function contribute(server: PluginServerContext) {
         listAgents: (options) => state.context.paseo.agents.list(options),
         log,
       });
+      // Stop may land during the delegation check: no log, host read or push afterwards.
+      if (stopped) return;
       if (delegations.pending) {
         log(`Skipped waiting-parent stall alert; reason=${delegations.source}; agent=${agent.id}; ${delegationDetail(delegations)}`);
         tracker.observe(alert.agentId, Date.now());

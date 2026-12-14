@@ -218,14 +218,17 @@ test('isMainAgent rejects cross-host parent-server labels', () => {
 });
 
 test('isMainAgent rejects the role labels that have a writer', () => {
-  // `dsh-orchestrator.role` is written by dsh-orchestrator; no plugin writes `cross-host-orchestrator.role`.
-  for (const key of ['dsh-orchestrator.role', 'role']) {
+  // `dsh-orchestrator.role` / `role` are written by dsh-orchestrator; `orchestrator.role`
+  // is written by cross-host-orchestrator on its remote children ("worker"). No plugin
+  // writes `cross-host-orchestrator.role`.
+  for (const key of ['dsh-orchestrator.role', 'role', 'orchestrator.role']) {
     for (const role of ['worker', 'subagent', 'sub-agent', 'child', 'Worker', ' CHILD ']) {
       assert.equal(isMainAgent({ parentAgentId: null, labels: { [key]: role } }), false, `${key}=${role}`);
     }
   }
   assert.equal(isMainAgent({ parentAgentId: null, labels: { role: 'orchestrator' } }), true);
   assert.equal(isMainAgent({ parentAgentId: null, labels: { 'dsh-orchestrator.role': 'planner' } }), true);
+  assert.equal(isMainAgent({ parentAgentId: null, labels: { 'orchestrator.role': 'orchestrator' } }), true);
   assert.equal(isMainAgent({ parentAgentId: null, labels: { role: 42 } }), true);
   // A label no plugin writes is not treated as a role, so a session carrying it stays a main session.
   assert.equal(isMainAgent({ parentAgentId: null, labels: { 'cross-host-orchestrator.role': 'worker' } }), true);

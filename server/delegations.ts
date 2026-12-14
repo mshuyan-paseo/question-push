@@ -107,12 +107,15 @@ export async function hasPendingDelegations(options: {
   let entries: readonly DelegationAgentEntry[] | undefined;
   if (options.listAgents) {
     const listAgents = options.listAgents;
-    // The daemon's default discovery hides archived and background agents; a running background
-    // child would otherwise be missed. Ask for both explicitly on every page (fetch_agents_request
-    // filter), then rely on archivedAt/status to judge whether each child has ended.
+    // The daemon's default discovery hides background agents; a running background
+    // child would otherwise be missed. Ask for background agents explicitly on every
+    // page (fetch_agents_request filter) and rely on status to judge whether each
+    // child has ended. Archived children are NOT requested: an archived child is never
+    // an active local child (isActiveLocalChild rejects archivedAt), so pulling up to
+    // 10,000 archived records per check only to discard them was pure overhead.
     const listAllStates: AgentListFn<DelegationAgentEntry> = (pageOptions) => listAgents({
       ...pageOptions,
-      filter: { ...pageOptions?.filter, includeArchived: true, includeBackground: true },
+      filter: { ...pageOptions?.filter, includeBackground: true },
     });
     try {
       entries = await collectAllAgentPages(listAllStates);

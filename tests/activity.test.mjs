@@ -75,6 +75,10 @@ test('setThreshold ignores invalid values and start gives each turn a fresh gene
   const first = tracker.start('a', 0);
   const second = tracker.start('a', 0);
   assert.notEqual(first, second);
-  assert.equal(tracker.key('a'), second);
-  assert.equal(tracker.check(21 * MINUTE).length, 1);
+  // v2.1.2: the unused `key()` accessor was removed; the generation still reaches
+  // callers through start()'s return value and keys every stall alert.
+  assert.equal('key' in tracker, false);
+  const alert = tracker.check(21 * MINUTE);
+  assert.equal(alert.length, 1);
+  assert.ok(alert[0].key.includes(second));
 });

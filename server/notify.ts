@@ -10,8 +10,12 @@ export type NotifyAgent = {
 };
 export type NotifyEvent = { agent: NotifyAgent; request: NotificationRequest };
 
-/** Label keys that mark a worker session. Each is written by the plugin named in it; keep only keys with a writer. */
-const CHILD_ROLE_LABEL_KEYS = ['dsh-orchestrator.role', 'role'] as const;
+/**
+ * Label keys that mark a worker session. Each is written by the plugin named in it; keep only keys
+ * with a writer (`dsh-orchestrator.role` and `role`: dsh-orchestrator; `orchestrator.role`:
+ * cross-host-orchestrator writes "worker" on its remote children).
+ */
+const CHILD_ROLE_LABEL_KEYS = ['dsh-orchestrator.role', 'role', 'orchestrator.role'] as const;
 const CHILD_ROLE_VALUE = /^(worker|subagent|sub-agent|child)$/i;
 
 export function isMainAgent(agent: Pick<NotifyAgent, 'parentAgentId' | 'labels' | 'background'>): boolean {
