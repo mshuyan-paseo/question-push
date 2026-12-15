@@ -30,7 +30,7 @@ test('main agent finished event goes through the official notification channel',
   const probe = notifierProbe();
   await probe.notifier.notify({
     agent: mainAgent(),
-    request: { id: 'turn:1000:1', kind: 'finished', preview: '部署完成，一切正常。' },
+    request: { id: 'turn:1000:1', kind: 'finished', preview: '部署完成，测试通过，release 已发布。' },
   });
 
   assert.equal(probe.sent.length, 1);
@@ -39,7 +39,7 @@ test('main agent finished event goes through the official notification channel',
   assert.equal(input.open.agentId, 'main-agent');
   assert.equal(input.data.kind, 'finished');
   assert.equal(input.key, notificationKey('finished', 'main-agent', 'turn:1000:1'));
-  assert.ok(input.title.includes('已结束'));
+  assert.equal(input.title, 'Paseo：会话已结束');
   assert.ok(input.body.includes('部署完成'));
   assert.ok(probe.logs.some((l) => l.includes('Delivered finished notification; agent=main-agent')));
 });

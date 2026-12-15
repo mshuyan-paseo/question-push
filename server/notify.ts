@@ -96,7 +96,7 @@ export function createNotifier(options: {
         const kind = event.request.kind;
         const title = kind === 'error' ? 'Paseo：会话执行失败'
           : kind === 'stalled' ? `Paseo：${event.request.label || '20 分钟'}无进展`
-          : `Paseo：${event.request.label || '会话'}已结束`;
+          : 'Paseo：会话已结束';
         const input: PluginNotificationSendInput = {
           title: plainPreview(title, 100),
           body: notificationBody(event.agent.title, event.request),

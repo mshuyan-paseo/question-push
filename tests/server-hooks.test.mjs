@@ -539,6 +539,32 @@ test('turn completion reads the newest whole turn and keeps only the matching tu
   }
 });
 
+test('completion title never guesses a task type from the reply text', async () => {
+  const reply = '部署完成，测试通过，release 已发布。';
+  const h = harness({
+    settings: readySettings(),
+    refs: {
+      'main-1': {
+        refetch: async () => ({
+          entries: [
+            { item: { type: 'user_message', text: '发布一下' }, turnId: 't1' },
+            { item: { type: 'assistant_message', text: reply }, turnId: 't1' },
+          ],
+        }),
+      },
+    },
+  });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 1);
+    assert.equal(h.sendCalls[0].title, 'Paseo：会话已结束');
+    assert.ok(h.sendCalls[0].body.includes(reply));
+  } finally {
+    h.cleanup();
+  }
+});
+
 test('a newer turn started before the read never supplies its reply to the old completion', async () => {
   const h = harness({
     settings: readySettings(),

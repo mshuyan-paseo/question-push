@@ -6,7 +6,7 @@ import { collectAllAgentPages } from './server/agents.ts';
 import { pruneMissingAgentState } from './server/state-prune.ts';
 import { ActivityTracker } from './server/activity.ts';
 import { currentTurnItems } from './server/operations.ts';
-import { latestReply, latestOutput, plainPreview, taskLabel } from './server/content.ts';
+import { latestReply, latestOutput, plainPreview } from './server/content.ts';
 import { notificationPreferences } from './shared/settings.ts';
 import { notificationAllowed } from './shared/preferences.ts';
 
@@ -364,7 +364,6 @@ export default function contribute(server: PluginServerContext) {
           const entries = event.turnId ? page.entries.filter(entry => entry.turnId === event.turnId) : page.entries;
           const text = latestReply(entries.map(({ item }) => item));
           preview = text;
-          label = taskLabel(text + (event.agent.title ?? ''));
         } catch { /* A history-fetch problem must not prevent the completion alert. */ }
         if (stopped) return; // stop landed during the completion read (success or failure)
         const delegations = await hasPendingDelegations({

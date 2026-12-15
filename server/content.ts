@@ -39,24 +39,6 @@ export function latestOutput(items: readonly TimelineContent[]): string {
   return '';
 }
 
-const TASK_LABELS: readonly (readonly [RegExp, string])[] = [
-  [/部署|\bdeploy\w*/i, '部署任务'],
-  [/发布|\brelease\w*/i, '发布任务'],
-  [/定时|\bschedule\w*|\bcron\w*/i, '定时任务'],
-  [/构建|\bbuild\w*/i, '构建任务'],
-  [/测试|\btest\w*/i, '测试任务'],
-];
-
-/**
- * Latin keywords match from a word boundary only, so ordinary words such as "latest"
- * (contains "test") or "protest" no longer mislabel a completion. Chinese keywords keep
- * substring matching because Chinese text has no word boundaries.
- */
-export function taskLabel(source: string): string {
-  for (const [pattern, label] of TASK_LABELS) if (pattern.test(source)) return label;
-  return '';
-}
-
 export function notificationBody(agentTitle: string | null, request: NotificationRequest): string {
   const fallback: Record<string, string> = {
     finished: '本轮回答已结束，暂无可用的回复内容。',

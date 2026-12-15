@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { latestReply, latestOutput, notificationBody, plainPreview, taskLabel } from '../server/content.ts';
+import { latestReply, latestOutput, notificationBody, plainPreview } from '../server/content.ts';
 
 test('error summaries keep the real error text and truncate to a bounded length', () => {
   const message = `provider crashed: ${'详细错误内容'.repeat(200)}`;
@@ -43,27 +43,4 @@ test('latestOutput falls back to the newest shell operation', () => {
     { type: 'tool_call', detail: { type: 'shell', command: 'npm test' } },
   ];
   assert.equal(latestOutput(items), '最近操作：npm test');
-});
-
-test('task labels match whole Latin words, not substrings', () => {
-  assert.equal(taskLabel('已更新到 latest 版本'), '');
-  assert.equal(taskLabel('a protest against the plan'), '');
-  assert.equal(taskLabel('latest contest results'), '');
-  assert.equal(taskLabel('run the test suite'), '测试任务');
-  assert.equal(taskLabel('tests passed'), '测试任务');
-  assert.equal(taskLabel('building the image'), '构建任务');
-  assert.equal(taskLabel('deployment finished'), '部署任务');
-  assert.equal(taskLabel('release notes published'), '发布任务');
-  assert.equal(taskLabel('scheduled job ran'), '定时任务');
-  assert.equal(taskLabel('crontab updated'), '定时任务');
-});
-
-test('task labels keep Chinese substring matching and priority order', () => {
-  assert.equal(taskLabel('部署完成'), '部署任务');
-  assert.equal(taskLabel('发布成功'), '发布任务');
-  assert.equal(taskLabel('定时任务已执行'), '定时任务');
-  assert.equal(taskLabel('构建通过'), '构建任务');
-  assert.equal(taskLabel('测试全部通过'), '测试任务');
-  assert.equal(taskLabel('部署并测试'), '部署任务');
-  assert.equal(taskLabel('普通会话回复'), '');
 });
