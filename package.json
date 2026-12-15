@@ -1,6 +1,6 @@
 {
   "name": "paseo-question-push",
-  "version": "2.1.5",
+  "version": "2.1.6",
   "private": true,
   "type": "module",
   "scripts": {
