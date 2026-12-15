@@ -19,15 +19,21 @@ const MAX_PAGES = 50;
 /**
  * Walks every page of `paseo.agents.list()` so no agent is missed on busy daemons.
  * A single unpaginated call only returns the first page and silently drops the rest.
+ * A host that repeats a cursor (or answers with the cursor it was just given) would only
+ * serve pages already collected, so the walk stops at the first repeat and keeps what it has.
  */
 export async function collectAllAgentPages<T>(list: AgentListFn<T>, maxPages = MAX_PAGES): Promise<T[]> {
   const all: T[] = [];
+  const seenCursors = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < maxPages; page += 1) {
+    // Record the cursor before asking for it, so `nextCursor` equal to the current one is a cycle too.
+    if (cursor !== undefined) seenCursors.add(cursor);
     const result = await list({ page: { limit: PAGE_LIMIT, ...(cursor ? { cursor } : {}) } });
     all.push(...result.entries);
-    if (!result.pageInfo.hasMore || !result.pageInfo.nextCursor) return all;
-    cursor = result.pageInfo.nextCursor;
+    const nextCursor = result.pageInfo.nextCursor;
+    if (!result.pageInfo.hasMore || !nextCursor || seenCursors.has(nextCursor)) return all;
+    cursor = nextCursor;
   }
   return all;
 }

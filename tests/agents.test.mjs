@@ -38,9 +38,37 @@ test('stops when hasMore is true but the cursor is missing', async () => {
   assert.equal(calls, 1);
 });
 
-test('a broken cursor cannot loop forever', async () => {
+test('a repeated cursor stops the walk at the first repeat instead of looping', async () => {
   let calls = 0;
-  const list = async () => { calls += 1; return page([{ id: 'a' }], true, 'same-cursor'); };
+  const cursors = [];
+  const list = async (options) => {
+    calls += 1;
+    cursors.push(options?.page?.cursor);
+    return page([{ id: `a${calls}` }], true, 'same-cursor');
+  };
+  const all = await collectAllAgentPages(list, 50);
+  assert.equal(calls, 2);
+  assert.deepEqual(cursors, [undefined, 'same-cursor']);
+  assert.deepEqual(all.map((entry) => entry.id), ['a1', 'a2']);
+});
+
+test('a two-cursor cycle stops at the first already-requested cursor', async () => {
+  let calls = 0;
+  const list = async (options) => {
+    calls += 1;
+    const cursor = options?.page?.cursor;
+    if (!cursor) return page([{ id: 'a' }], true, 'cursor-x');
+    if (cursor === 'cursor-x') return page([{ id: 'b' }], true, 'cursor-y');
+    return page([{ id: 'c' }], true, 'cursor-x');
+  };
+  const all = await collectAllAgentPages(list, 50);
+  assert.equal(calls, 3);
+  assert.deepEqual(all.map((entry) => entry.id), ['a', 'b', 'c']);
+});
+
+test('the page cap still bounds a walk with ever-new cursors', async () => {
+  let calls = 0;
+  const list = async () => { calls += 1; return page([{ id: `p${calls}` }], true, `cursor-${calls}`); };
   const all = await collectAllAgentPages(list, 3);
   assert.equal(calls, 3);
   assert.equal(all.length, 3);

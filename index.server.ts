@@ -87,7 +87,7 @@ export default function contribute(server: PluginServerContext) {
   //   stop() clears everything. The tick also drops entries whose epoch moved, that became watched
   //   again, or whose session is archived/closed/vanished.
   const MAX_PENDING_COMPLETIONS = 200;
-  type PendingCompletion = { agent: NotifyAgent; requestId: string; label: string; preview: string; epoch: number; context: PluginHookContext };
+  type PendingCompletion = { agent: NotifyAgent; requestId: string; preview: string; epoch: number; context: PluginHookContext };
   const pendingCompletions = new Map<string, PendingCompletion>();
   const deferCompletion = (entry: PendingCompletion) => {
     // One entry per session (the newest completion wins) and a hard cap: the oldest entry is
@@ -349,7 +349,6 @@ export default function contribute(server: PluginServerContext) {
       // current turn, and the completion alert reads its own newest-whole-turn page.
       // Removing the await also removes a stop/checkpoint window at every turn end.
       if (currentTurnEpoch(agent.id) === epoch && watched.get(agent.id) === endingState) stopWatching(agent.id);
-      let label = '';
       let preview = '';
       if (event.outcome.kind === 'failed') {
         // The native agentError body is a fixed "Encountered an error."; carry the real error text.
@@ -382,7 +381,7 @@ export default function contribute(server: PluginServerContext) {
           // still the session's current turn (a newer turn/close/archive during the awaits above
           // already deleted the slot or bumped the epoch: never re-add it, never push twice).
           if (!stopped && currentTurnEpoch(agent.id) === epoch) {
-            deferCompletion({ agent, requestId: `turn:${turnKey}`, label, preview, epoch, context });
+            deferCompletion({ agent, requestId: `turn:${turnKey}`, preview, epoch, context });
             log(`Deferred waiting-parent notification; reason=${delegations.source}; agent=${agent.id}; request=turn:${turnKey}`);
           }
           return;
@@ -394,7 +393,7 @@ export default function contribute(server: PluginServerContext) {
         : `turn:${turnKey}`;
       await notifier.notify({
         agent,
-        request: { id: requestId, kind: event.outcome.kind === 'failed' ? 'error' : 'finished', label, preview },
+        request: { id: requestId, kind: event.outcome.kind === 'failed' ? 'error' : 'finished', preview },
       });
     }),
   ];
@@ -436,7 +435,7 @@ export default function contribute(server: PluginServerContext) {
         // Remove BEFORE notifying: the notify awaits host reads, and a re-entrant pass must
         // never pick the same entry up twice.
         pendingCompletions.delete(agentId);
-        await notifier.notify({ agent: entry.agent, request: { id: entry.requestId, kind: 'finished', label: entry.label, preview: entry.preview } });
+        await notifier.notify({ agent: entry.agent, request: { id: entry.requestId, kind: 'finished', preview: entry.preview } });
       }
       if (stopped) return;
     }
