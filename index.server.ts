@@ -46,12 +46,18 @@ export default function contribute(server: PluginServerContext) {
   //   turnId and is correctly deduped against that turn's own notification;
   // - with neither available, an instance-unique key (nonce + synchronous epoch) prefers
   //   over-push to swallowing. The plugin does not promise stronger uniqueness than the host.
-  // INSTANCE_NONCE is generated once per contribute(). v2.1.2: every per-agent map below
-  // (lastStartedTurnId, endedAgents, revisions, turnEpochs; v2.1.4 adds pendingCompletions) is
-  // released by forgetAgent() on agent.close.after / agent.archive.after so a long-running daemon
-  // no longer grows them without bound (endedAgents/revisions/pendingCompletions of sessions that
-  // are deleted without a close event are released by the periodic prune of the 30s tick, v2.1.4). A null terminal that lands AFTER its close loses the turnId attribution
-  // and falls back to the nonce key (over-push, never swallowing) — the accepted trade-off.
+  // INSTANCE_NONCE is generated once per contribute(). Release paths (A-P1-2 fix):
+  // - turnEpochs / lastStartedTurnId are written synchronously for EVERY agent (main and child).
+  //   agent.close.after releases them via forgetClosedTurnState() for main AND child sessions,
+  //   guarded by the turn epoch so a turn reopened during the identity await keeps its state;
+  //   agent.archive.after releases them via forgetAgent() for every agent.
+  // - endedAgents / revisions deliberately survive close.after (they block a stale bootstrap
+  //   re-watch) and are released by the next turn.before, by archive.after (forgetAgent), or by
+  //   the periodic prune; pendingCompletions is dropped on close/archive and by forgetAgent.
+  // - sessions deleted without a close event are released by the periodic prune of the 30s tick
+  //   (v2.1.4; A-P1-2 extends it to turnEpochs/lastStartedTurnId as a defense-in-depth safety net).
+  // A null terminal that lands AFTER its close loses the turnId attribution and falls back to
+  // the nonce key (over-push, never swallowing) — the accepted trade-off.
   const INSTANCE_NONCE = randomUUID();
   const lastStartedTurnId = new Map<string, string>();
   const endedAgents = new Set<string>();
@@ -291,7 +297,16 @@ export default function contribute(server: PluginServerContext) {
     server.addHook('agent.close.after', async (event, context) => {
       const epoch = bumpTurnEpoch(event.agent.id);
       const agent = await resolveIdentity(event.agent, context);
-      if (stopped || !isMainAgent(agent)) return;
+      if (stopped) return;
+      if (!isMainAgent(agent)) {
+        // A-P1-2: turn.before wrote this child's turnEpochs/lastStartedTurnId synchronously, so
+        // close.after must release them too — otherwise closed-but-never-archived children grow
+        // both maps without bound. The same epoch guard as the main path applies: a turn.before
+        // that re-entered while the identity await was in flight owns the state, and this stale
+        // close must not wipe it.
+        if (currentTurnEpoch(event.agent.id) === epoch) forgetClosedTurnState(event.agent.id);
+        return;
+      }
       changed(agent.id);
       // A reopened turn (or any newer turn event) already owns the state: a late close
       // must not end the agent or stop its watch.
@@ -475,11 +490,13 @@ export default function contribute(server: PluginServerContext) {
     if (pruneTickCounter >= PRUNE_EVERY_TICKS) {
       pruneTickCounter = 0;
       const pruneContext = lastBootstrapContext;
-      if ((endedAgents.size > 0 || revisions.size > 0 || pendingCompletions.size > 0) && pruneContext) {
+      if ((endedAgents.size > 0 || revisions.size > 0 || pendingCompletions.size > 0 || turnEpochs.size > 0 || lastStartedTurnId.size > 0) && pruneContext) {
         try {
-          const entries = await collectAllAgentPages((options) => pruneContext.paseo.agents.list(options));
+          // A-P1-2: turnEpochs/lastStartedTurnId also hold background agents, which the default
+          // discovery list hides; include them so only truly vanished sessions are pruned.
+          const entries = await collectAllAgentPages((options) => pruneContext.paseo.agents.list({ ...options, filter: { ...options?.filter, includeBackground: true } }));
           if (!stopped) {
-            const removed = pruneMissingAgentState({ endedAgents, revisions, pendingCompletions }, new Set(entries.map(({ agent }) => agent.id)));
+            const removed = pruneMissingAgentState({ endedAgents, revisions, pendingCompletions, turnEpochs, lastStartedTurnId }, new Set(entries.map(({ agent }) => agent.id)));
             if (removed.length > 0) log(`Released state of vanished sessions; count=${removed.length}`);
           }
         } catch { /* A failed list is retried on the next prune cycle. */ }

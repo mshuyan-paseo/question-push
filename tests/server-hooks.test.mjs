@@ -1965,14 +1965,19 @@ test('pruneMissingAgentState releases only the entries absent from the authorita
   const endedAgents = new Set(['gone-1', 'kept-1']);
   const revisions = new Map([['gone-1', 3], ['kept-2', 1]]);
   const pendingCompletions = new Map([['gone-2', {}], ['kept-1', {}]]);
-  const removed = pruneMissingAgentState({ endedAgents, revisions, pendingCompletions }, new Set(['kept-1', 'kept-2']));
+  const turnEpochs = new Map([['gone-3', 2], ['kept-1', 1]]);
+  const lastStartedTurnId = new Map([['gone-3', 't9'], ['kept-2', 't8']]);
+  const containers = { endedAgents, revisions, pendingCompletions, turnEpochs, lastStartedTurnId };
+  const removed = pruneMissingAgentState(containers, new Set(['kept-1', 'kept-2']));
   assert.deepEqual([...endedAgents], ['kept-1']);
   assert.deepEqual([...revisions.keys()], ['kept-2']);
   assert.deepEqual([...pendingCompletions.keys()], ['kept-1']);
-  assert.deepEqual(removed.sort(), ['gone-1', 'gone-1', 'gone-2']);
+  assert.deepEqual([...turnEpochs.keys()], ['kept-1']);
+  assert.deepEqual([...lastStartedTurnId.keys()], ['kept-2']);
+  assert.deepEqual(removed.sort(), ['gone-1', 'gone-1', 'gone-2', 'gone-3', 'gone-3']);
   // An empty daemon releases everything; an unchanged set releases nothing.
-  assert.deepEqual(pruneMissingAgentState({ endedAgents, revisions, pendingCompletions }, new Set()), ['kept-1', 'kept-2', 'kept-1']);
-  assert.deepEqual(pruneMissingAgentState({ endedAgents: new Set(), revisions: new Map(), pendingCompletions: new Map() }, new Set()), []);
+  assert.deepEqual(pruneMissingAgentState(containers, new Set()), ['kept-1', 'kept-2', 'kept-1', 'kept-1', 'kept-2']);
+  assert.deepEqual(pruneMissingAgentState({ endedAgents: new Set(), revisions: new Map(), pendingCompletions: new Map(), turnEpochs: new Map(), lastStartedTurnId: new Map() }, new Set()), []);
 });
 
 test('v2.1.4: every 20th tick releases the state of deleted sessions and their deferred completions', async () => {
@@ -1981,7 +1986,7 @@ test('v2.1.4: every 20th tick releases the state of deleted sessions and their d
     const listCalls = [];
     const listAgents = async (options) => {
       listCalls.push(options);
-      // The prune walk uses the plain discovery list (no includeBackground filter); the daemon
+      // The prune walk includes background agents (A-P1-2 turn-state coverage); the daemon
       // still knows main-1 in the control run and has lost it in the vanished run.
       return { entries: vanished ? [] : [listEntry('main-1', { status: 'idle' })], pageInfo: { hasMore: false, nextCursor: null } };
     };
@@ -2032,5 +2037,99 @@ test('v2.1.4: a failed prune list walk is retried on the next cycle and never st
     assert.equal(h.sendCalls[0].key, turnKey('t1'));
   } finally {
     h.cleanup();
+  }
+});
+
+// ---- A-P1-2: closed-but-never-archived child sessions must not retain turn state ----
+
+// turnEpochs/lastStartedTurnId live in the contribute() closure. Track every Map created while
+// the plugin initializes (the same observation technique as the audit's leak repro), then
+// identify the two turn maps by their child-id keys and assert their exact sizes.
+function harnessWithTrackedMaps(options = {}) {
+  const OriginalMap = globalThis.Map;
+  const tracked = [];
+  class TrackedMap extends OriginalMap {
+    constructor(...args) { super(...args); tracked.push(this); }
+  }
+  globalThis.Map = TrackedMap;
+  let h;
+  try { h = harness(options); } finally { globalThis.Map = OriginalMap; }
+  return { h, tracked };
+}
+
+test('A-P1-2: 500 child sessions closed without archive leave zero turnEpochs/lastStartedTurnId entries', async () => {
+  const { h, tracked } = harnessWithTrackedMaps({ settings: readySettings() });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('child-0', 'main-1'), turnId: 't0' });
+    const turnMaps = tracked.filter((m) => m.has('child-0'));
+    assert.equal(turnMaps.length, 2, 'exactly turnEpochs and lastStartedTurnId hold the child turn state');
+    await h.fire('agent.close.after', { agent: agent('child-0', 'main-1') });
+    for (let i = 1; i < 500; i += 1) {
+      const id = `child-${i}`;
+      await h.fire('agent.turn.before', { agent: agent(id, 'main-1'), turnId: `t${i}` });
+      await h.fire('agent.close.after', { agent: agent(id, 'main-1') });
+    }
+    for (const m of turnMaps) assert.equal(m.size, 0, 'no closed child retains turn state without an archive event');
+    assert.equal(h.sendCalls.length, 0, 'child sessions never notify');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('A-P1-2: a stale child close.after does not wipe the state of a turn reopened during its identity await', async () => {
+  const { h, tracked } = harnessWithTrackedMaps({ settings: readySettings() });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('child-1', 'main-1'), turnId: 't1' });
+    const turnMaps = tracked.filter((m) => m.has('child-1'));
+    assert.equal(turnMaps.length, 2);
+    // close.after bumps the epoch synchronously, then suspends on the identity await.
+    const closing = h.hooks.get('agent.close.after')({ agent: agent('child-1', 'main-1') }, h.context);
+    // A new turn re-enters before the close continuation lands: it owns the state now.
+    await h.fire('agent.turn.before', { agent: agent('child-1', 'main-1'), turnId: 't2' });
+    await closing;
+    const epochs = turnMaps.find((m) => typeof m.get('child-1') === 'number');
+    const turnIds = turnMaps.find((m) => typeof m.get('child-1') === 'string');
+    assert.ok(epochs && turnIds, 'both turn maps still hold the reopened child state');
+    assert.equal(turnIds.get('child-1'), 't2', 'the reopened turn keeps its own turnId attribution');
+    assert.ok(epochs.get('child-1') >= 3, 'the reopened turn epoch survived the stale close');
+    // A later close without re-entry releases the state again (symmetric with the main path).
+    await h.fire('agent.close.after', { agent: agent('child-1', 'main-1') });
+    for (const m of turnMaps) assert.equal(m.size, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('A-P1-2: the periodic prune releases vanished child turn state and keeps live background children', async () => {
+  for (const vanished of [true, false]) {
+    const listCalls = [];
+    const listAgents = async (options) => {
+      listCalls.push(options);
+      if (vanished) return emptyPage;
+      // Daemon-like: the background child is hidden unless the walk explicitly includes it.
+      const entries = [listEntry('main-1', { status: 'idle' })];
+      if (options?.filter?.includeBackground === true) {
+        entries.push(listEntry('child-1', { background: true, status: 'idle', labels: { 'paseo.parent-agent-id': 'main-1' } }));
+      }
+      return { entries, pageInfo: { hasMore: false, nextCursor: null } };
+    };
+    const { h, tracked } = harnessWithTrackedMaps({ settings: readySettings(), listAgents });
+    try {
+      // The parent main turn establishes the prune context (bootstrap) as in the real fleet.
+      await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't-main' });
+      await h.fire('agent.turn.before', { agent: agent('child-1', 'main-1'), turnId: 't1' });
+      const turnMaps = tracked.filter((m) => m.has('child-1'));
+      assert.equal(turnMaps.length, 2);
+      for (let i = 0; i < 20; i += 1) await h.tick();
+      const pruneCall = listCalls.at(-1);
+      assert.equal(pruneCall?.filter?.includeBackground, true, 'the prune walk includes background agents');
+      for (const m of turnMaps) {
+        // Live run: both the parent main-1 and the background child-1 exist, so both entries
+        // survive; vanished run: the complete walk returns nothing and every entry is released.
+        assert.equal(m.size, vanished ? 0 : 2, vanished ? 'vanished child turn state is released' : 'live background child turn state survives');
+      }
+    } finally {
+      h.cleanup();
+    }
   }
 });
