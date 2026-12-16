@@ -217,10 +217,11 @@ test('isMainAgent rejects cross-host parent-server labels', () => {
   assert.equal(isMainAgent({ parentAgentId: null, labels: { 'paseo.parent-agent-id': 'main-1', 'paseo.parent-server-id': 'srv_remote' } }), false);
 });
 
-test('isMainAgent rejects the role labels that have a writer', () => {
-  // `dsh-orchestrator.role` / `role` are written by dsh-orchestrator; `orchestrator.role`
-  // is written by cross-host-orchestrator on its remote children ("worker"). No plugin
-  // writes `cross-host-orchestrator.role`.
+test('isMainAgent rejects the defensive role labels', () => {
+  // `dsh-orchestrator.role` is written by dsh-orchestrator; `role` is a legacy defensive
+  // key and `orchestrator.role` a reserved defensive key with no current writer
+  // (cross-host-orchestrator only reads it, never writes it). No plugin writes
+  // `cross-host-orchestrator.role`.
   for (const key of ['dsh-orchestrator.role', 'role', 'orchestrator.role']) {
     for (const role of ['worker', 'subagent', 'sub-agent', 'child', 'Worker', ' CHILD ']) {
       assert.equal(isMainAgent({ parentAgentId: null, labels: { [key]: role } }), false, `${key}=${role}`);

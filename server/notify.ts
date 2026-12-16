@@ -11,9 +11,12 @@ export type NotifyAgent = {
 export type NotifyEvent = { agent: NotifyAgent; request: NotificationRequest };
 
 /**
- * Label keys that mark a worker session. Each is written by the plugin named in it; keep only keys
- * with a writer (`dsh-orchestrator.role` and `role`: dsh-orchestrator; `orchestrator.role`:
- * cross-host-orchestrator writes "worker" on its remote children).
+ * Label keys that mark a worker session. `dsh-orchestrator.role` is written by
+ * dsh-orchestrator on its worker sessions; `role` is a legacy defensive key.
+ * `orchestrator.role` is a RESERVED defensive key with no current writer:
+ * cross-host-orchestrator only reads it, never writes it. Child-session exclusion is
+ * authoritative via the parent labels (`paseo.parent-agent-id` / `paseo.parent-server-id`)
+ * checked above; the role keys are an extra defensive layer only.
  */
 const CHILD_ROLE_LABEL_KEYS = ['dsh-orchestrator.role', 'role', 'orchestrator.role'] as const;
 const CHILD_ROLE_VALUE = /^(worker|subagent|sub-agent|child)$/i;

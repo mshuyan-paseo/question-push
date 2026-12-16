@@ -1,13 +1,13 @@
 # Upgrade compatibility
 
-The notification plugin supports Paseo `>=0.21.2`. v2.0.0 is a breaking upgrade: delivery moved from direct Expo push to the official `server.notifications.send()` channel, and question/approval pushes were removed because the native `agentPermission` notification covers them. The plugin no longer reads any daemon-private state file: neither `push-tokens.json`, nor the daemon `server-id` file, nor the former delegation files.
+The notification plugin supports Paseo `>=0.21.4`. v2.0.0 is a breaking upgrade: delivery moved from direct Expo push to the official `server.notifications.send()` channel, and question/approval pushes were removed because the native `agentPermission` notification covers them. The plugin no longer reads any daemon-private state file: neither `push-tokens.json`, nor the daemon `server-id` file, nor the former delegation files.
 
 The supported notification types are intentionally limited to completed turns (`finished`), failures (`error`), and stalled turns (`stalled`). The notifier rejects every other kind at its final delivery boundary, so a future lifecycle hook cannot silently reintroduce removed categories. The settings schema (version 3) drops the `questions` and `approvals` toggles during migration.
 
 Main-session-only delivery is enforced at three layers:
 
 1. Lifecycle hooks filter `parentAgentId` (the daemon derives it from the `paseo.parent-agent-id` label).
-2. Hook events are cross-checked against the current agent snapshot's labels (`paseo.parent-agent-id`, `paseo.parent-server-id`, the role labels `dsh-orchestrator.role`, `role` and `orchestrator.role`), with a `refresh()` fallback when the snapshot is not cached. `cross-host-orchestrator.role` is not read: no plugin writes it (`orchestrator.role` is the key cross-host-orchestrator writes on its remote workers).
+2. Hook events are cross-checked against the current agent snapshot's labels (`paseo.parent-agent-id`, `paseo.parent-server-id`, the role labels `dsh-orchestrator.role`, `role` and `orchestrator.role`), with a `refresh()` fallback when the snapshot is not cached. Child-session exclusion is authoritative via the parent labels (`paseo.parent-agent-id` / `paseo.parent-server-id`); `orchestrator.role` is a reserved defensive key with no current writer (cross-host-orchestrator only reads it, never writes it), and `cross-host-orchestrator.role` is not read because no plugin writes it.
 3. Background helper agents are excluded.
 
 The former structured subagent-request check was removed together with permission pushes: provider subagent requests no longer reach any plugin delivery path, because the plugin only constructs `finished`/`error`/`stalled` requests itself.
@@ -22,7 +22,7 @@ Notification keys combine event kind, agent id, and the turn/incident/error fing
 
 Run this checklist after every Paseo or plugin dependency upgrade:
 
-1. Update `@getpaseo/plugin` in `package.json` to the installed client version (`>=0.21.2`).
+1. Update `@getpaseo/plugin` in `package.json` to the installed client version (`>=0.21.4`).
 2. Run `npm install`.
 3. Run `npm run typecheck`.
 4. Run `npm test`.

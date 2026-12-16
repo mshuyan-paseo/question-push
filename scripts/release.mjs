@@ -4,21 +4,75 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const DEV = 'refs/heads/dev';
+const MAIN = 'refs/heads/main';
 const PACKAGE = 'package.json';
 const MANIFEST = 'paseo-plugin.json';
 const LOCK = 'package-lock.json';
+const VERSION_TS = 'shared/version.ts';
 const stableVersion = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 const oldPrefix = /^(?:v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\s*·\s*)+/i;
 const bumps = ['major', 'minor', 'patch'];
 let cwd = process.cwd();
 
-function git(args, { input, env = process.env } = {}) {
+function git(args, { input, env = process.env, trim = true } = {}) {
   const result = spawnSync('git', args, { cwd, env, input, encoding: 'utf8', windowsHide: true });
   if (result.error) throw result.error;
   if (result.status !== 0) {
-    throw new Error('git ' + args[0] + ' failed: ' + (result.stderr || result.stdout || result.signal).trim());
+    throw new Error('git ' + args[0] + ' failed: ' + (result.stderr || result.stdout || result.signal || 'exit ' + result.status).trim());
   }
-  return result.stdout.trimEnd();
+  return trim ? result.stdout.trimEnd() : result.stdout;
+}
+
+function runNpmScript(scriptName) {
+  const npmExecPath = process.env.npm_execpath;
+  let result;
+  if (npmExecPath && /\.(?:c|m)?js$/i.test(npmExecPath)) {
+    result = spawnSync(process.execPath, [npmExecPath, 'run', scriptName], {
+      cwd,
+      shell: false,
+      stdio: 'pipe',
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+  } else if (process.platform === 'win32') {
+    result = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm.cmd', 'run', scriptName], {
+      cwd,
+      shell: false,
+      stdio: 'pipe',
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+  } else {
+    result = spawnSync('npm', ['run', scriptName], {
+      cwd,
+      shell: false,
+      stdio: 'pipe',
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+  }
+  if (result.stdout) console.log(result.stdout);
+  if (result.stderr) console.error(result.stderr);
+  if (result.status !== 0) {
+    throw new Error(scriptName + ' failed with status ' + result.status);
+  }
+}
+
+function runWorkspaceChecks() {
+  let pkg;
+  try {
+    pkg = JSON.parse(readFileSync(join(cwd, PACKAGE), 'utf8'));
+  } catch (error) {
+    throw new Error('Cannot read ' + PACKAGE + ': ' + error.message);
+  }
+  const scripts = pkg.scripts ?? {};
+  if (scripts.typecheck) runNpmScript('typecheck');
+  if (scripts['build:check']) runNpmScript('build:check');
+  if (scripts.test) runNpmScript('test');
+  // Standalone UI gates run only when `test` does not already invoke them, so a
+  // repository whose test chain includes the UI gate never runs it twice.
+  if (scripts['test:ui-structure'] && !String(scripts.test ?? '').includes('ui-structure')) runNpmScript('test:ui-structure');
+  if (scripts['verify:ui'] && !String(scripts.test ?? '').includes('verify:ui')) runNpmScript('verify:ui');
 }
 
 function requireObject(value, label) {
@@ -36,6 +90,14 @@ function readJson(commit, name) {
     throw new Error('Cannot read ' + name + ': ' + error.message);
   }
   return requireObject(value, name);
+}
+
+function readOptionalText(rev, filePath) {
+  try {
+    return git(['cat-file', 'blob', rev + ':' + filePath], { trim: false });
+  } catch {
+    return null;
+  }
 }
 
 function formatJson(doc) {
@@ -97,6 +159,20 @@ function prepareMetadata(base, input) {
     }
     edits.push([LOCK, lock]);
   }
+  const versionTsText = readOptionalText(base, VERSION_TS);
+  if (versionTsText !== null) {
+    const versionPattern = /(PLUGIN_VERSION\s*=\s*)["'][^"']+["']/;
+    if (!versionPattern.test(versionTsText)) {
+      throw new Error('Cannot locate PLUGIN_VERSION constant in ' + VERSION_TS);
+    }
+    const updatedVersionTs = versionTsText.replace(
+      /(PLUGIN_VERSION\s*=\s*)["'][^"']+["']/,
+      `$1"${version}"`,
+    );
+    if (updatedVersionTs !== versionTsText) {
+      edits.push([VERSION_TS, updatedVersionTs]);
+    }
+  }
   return { version, current, edits };
 }
 
@@ -110,7 +186,8 @@ function createTree(base, edits) {
     for (const [file, value] of edits) {
       const mode = git(['ls-tree', base, '--', file]).split(' ')[0];
       if (mode !== '100644' && mode !== '100755') throw new Error('Expected a tracked regular file: ' + file);
-      const blob = git(['hash-object', '-w', '--stdin', '--path=' + file], { input: formatJson(value) });
+      const input = typeof value === 'string' ? value : formatJson(value);
+      const blob = git(['hash-object', '-w', '--stdin', '--path=' + file], { input });
       git(['update-index', '--cacheinfo', mode + ',' + blob + ',' + file], { env });
     }
     return git(['write-tree'], { env });
@@ -132,56 +209,29 @@ function requireCleanDev() {
   }
 }
 
-// Pre-release gate (v2.1.3): runs every workspace check the repository declares — `typecheck`,
-// `build:check` (the canonical import-boundary + UI-contract gates) and `test` (which includes
-// `test:ui-structure`) — so a failing check aborts the release before any ref moves. Scripts a
-// fixture does not declare are skipped (e.g. the release selftest).
-// npm is invoked without a shell argument string (dsh-orchestrator@acd8102 pattern) to avoid
-// DEP0190 and Windows quoting issues.
-function runNpmScript(scriptName) {
-  const npmExecPath = process.env.npm_execpath;
-  let result;
-  if (npmExecPath && /\.(?:c|m)?js$/i.test(npmExecPath)) {
-    result = spawnSync(process.execPath, [npmExecPath, 'run', scriptName], {
-      cwd, shell: false, stdio: 'pipe', encoding: 'utf8', windowsHide: true,
-    });
-  } else if (process.platform === 'win32') {
-    result = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm.cmd', 'run', scriptName], {
-      cwd, shell: false, stdio: 'pipe', encoding: 'utf8', windowsHide: true,
-    });
-  } else {
-    result = spawnSync('npm', ['run', scriptName], {
-      cwd, shell: false, stdio: 'pipe', encoding: 'utf8', windowsHide: true,
-    });
-  }
-  if (result.stdout) console.log(result.stdout);
-  if (result.stderr) console.error(result.stderr);
-  if (result.status !== 0) {
-    throw new Error(scriptName + ' failed with status ' + result.status);
-  }
-}
-
-function runWorkspaceChecks() {
-  let pkg;
-  try {
-    pkg = JSON.parse(readFileSync(join(cwd, PACKAGE), 'utf8'));
-  } catch {
-    return;
-  }
-  const scripts = pkg.scripts ?? {};
-  if (scripts.typecheck) runNpmScript('typecheck');
-  if (scripts['build:check']) runNpmScript('build:check');
-  if (scripts.test) runNpmScript('test');
-}
-
 function publishLocalRefs(base, commit, tagRef, tagObject) {
-  // Apply only the checked fast-forward. The branch and tag then move in one ref transaction.
+  // Apply only the checked fast-forward. dev, main and the tag then move in ONE
+  // atomic ref transaction, so main can never lag behind a published release.
   requireCleanDev();
   if (git(['rev-parse', 'HEAD']) !== base) throw new Error('dev moved while preparing the release');
+  // main must be absent (created at the release commit) or fast-forwardable from
+  // base. A diverged main aborts BEFORE any worktree or ref change.
+  const oldMain = git(['for-each-ref', '--format=%(objectname)', MAIN]);
+  if (oldMain) {
+    try {
+      git(['merge-base', '--is-ancestor', MAIN, base]);
+    } catch {
+      throw new Error('refs/heads/main has diverged from dev; release refused (main only fast-forwards, no ref was moved)');
+    }
+  }
+  const mainUpdate = oldMain
+    ? 'update ' + MAIN + ' ' + commit + ' ' + oldMain
+    : 'create ' + MAIN + ' ' + commit;
   git(['read-tree', '-m', '-u', base, commit]);
   try {
     git(['update-ref', '--stdin'], {
       input: ['start', 'update ' + DEV + ' ' + commit + ' ' + base,
+        mainUpdate,
         'create ' + tagRef + ' ' + tagObject, 'prepare', 'commit', ''].join('\n'),
     });
   } catch (error) {
@@ -189,16 +239,17 @@ function publishLocalRefs(base, commit, tagRef, tagObject) {
     if (git(['branch', '--show-current']) !== 'dev' || git(['rev-parse', 'HEAD']) !== base) {
       throw new Error(error.message + '\nRepository changed concurrently; inspect its state before retrying.');
     }
+    const recovery = '\nTo recover manually, run: git reset --hard ' + base;
     try {
       git(['read-tree', '-m', '-u', commit, base]);
     } catch (rollbackError) {
-      throw new Error(error.message + '\nRollback failed: ' + rollbackError.message);
+      throw new Error(error.message + recovery + '\nRollback failed: ' + rollbackError.message);
     }
-    throw error;
+    throw new Error(error.message + recovery);
   }
 }
 
-function release(input) {
+function release(input, { skipChecks } = {}) {
   if (process.env.GIT_INDEX_FILE) throw new Error('Unset GIT_INDEX_FILE before releasing');
   cwd = git(['rev-parse', '--show-toplevel']);
   requireCleanDev();
@@ -208,8 +259,12 @@ function release(input) {
   const tagRef = 'refs/tags/' + tag;
   const [existingType, , existingCommit] = tagFields(tagRef);
   if (existingType) {
-    const metadataMatches = edits.every(([name, value]) =>
-      JSON.stringify(readJson(base, name)) === JSON.stringify(value));
+    const metadataMatches = edits.every(([name, value]) => {
+      if (typeof value === 'string') {
+        return readOptionalText(base, name) === value;
+      }
+      return JSON.stringify(readJson(base, name)) === JSON.stringify(value);
+    });
     if (current === version && metadataMatches && existingType === 'tag' && existingCommit === base) {
       console.log(tag + ' already released at ' + base + ' (no changes)');
       return;
@@ -218,11 +273,21 @@ function release(input) {
   }
   if (version === current) throw new Error('This version is already in package.json without a matching release tag');
 
-  runWorkspaceChecks();
+  if (skipChecks) {
+    // v0.7.5 gate hygiene (D1-5): the emergency bypass must be loud and auditable.
+    // ANSI red + bold built from char codes (no escape-sequence ambiguity in this file).
+    const ESC = String.fromCharCode(27);
+    const RED_BOLD = ESC + '[31m' + ESC + '[1m';
+    const RESET = ESC + '[0m';
+    console.error(RED_BOLD + 'WARNING: --skip-checks BYPASSES THE typecheck / build:check / test RELEASE GATES!' + RESET);
+    console.error(RED_BOLD + 'THE AUDIT MARKER [skip-checks] WILL BE RECORDED IN THE RELEASE COMMIT AND ANNOTATED TAG.' + RESET);
+  } else {
+    runWorkspaceChecks();
+  }
   const tree = createTree(base, edits);
-  const message = 'Release ' + tag;
+  const message = 'Release ' + tag + (skipChecks ? ' [skip-checks]' : '');
   const commit = git(['commit-tree', tree, '-p', base, '-m', message]);
-  git(['diff', '--check', base, commit]);
+  git(['-c', 'core.whitespace=cr-at-eol', 'diff', '--check', base, commit]);
   const tagger = git(['var', 'GIT_COMMITTER_IDENT']);
   const tagObject = git(['mktag'], {
     input: ['object ' + commit, 'type commit', 'tag ' + tag, 'tagger ' + tagger, '', message, ''].join('\n'),
@@ -231,13 +296,16 @@ function release(input) {
   console.log(tag + ' created at ' + commit);
 }
 
-const [, , argument, ...rest] = process.argv;
-if (!argument || rest.length || argument === '--help' || argument === '-h') {
-  console.log('Usage: node scripts/release.mjs <X.Y.Z|patch|minor|major>');
-  process.exitCode = (argument === '--help' || argument === '-h') && rest.length === 0 ? 0 : 1;
+const args = process.argv.slice(2);
+const skipChecks = args.includes('--skip-checks');
+const positional = args.filter((a) => a !== '--skip-checks');
+const argument = positional[0];
+if (!argument || positional.length !== 1 || argument === '--help' || argument === '-h') {
+  console.log('Usage: node scripts/release.mjs [--skip-checks] <X.Y.Z|patch|minor|major>');
+  process.exitCode = (argument === '--help' || argument === '-h') && positional.length <= 1 ? 0 : 1;
 } else {
   try {
-    release(argument);
+    release(argument, { skipChecks });
   } catch (error) {
     console.error('Release failed: ' + error.message);
     process.exitCode = 1;

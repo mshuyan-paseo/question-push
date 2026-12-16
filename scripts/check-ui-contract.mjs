@@ -7,7 +7,7 @@ import ts from 'typescript';
  * Static host-settings UI layout contract gate — canonical-v3 (FAST HINT ONLY).
  *
  * 快速提示：本脚本只做零误报的字面量/直接结构检测，不再作为结构正确性的证明。
- * 结构正确性以 scripts/ui-structure 的运行时检查（G2，渲染真实组件树）为准。
+ * 结构正确性以 scripts/ui-structure / verify:ui 的运行时检查（G2，渲染真实组件树）为准。
  * (GATE-REDESIGN §3.4; SPIKE-REPORT §3.6.)
  *
  * Retained rules (U3/U4/U5a behavior unchanged from canonical-v2; U1 broadened in v3-r3):
@@ -337,6 +337,6 @@ if (process.argv[1] && resolve(process.argv[1]) === SCRIPT_PATH) {
     }
     process.exitCode = 1;
   } else {
-    console.log(`UI contract check passed (fast hint): ${result.scanned.length} client-reachable source files; U1/U3/U4/U5a clean. Structural correctness is proven by scripts/ui-structure runtime tests.`);
+    console.log(`UI contract check passed (fast hint): ${result.scanned.length} client-reachable source files; U1/U3/U4/U5a clean. Structural correctness is proven by scripts/ui-structure / verify:ui runtime tests.`);
   }
 }
