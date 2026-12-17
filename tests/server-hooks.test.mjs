@@ -22,7 +22,9 @@ const HOOKS = [
 
 // v2.1.2: the delegation check no longer requests archived agents; `filter.includeBackground`
 // is the marker that distinguishes its list calls from the filter-less bootstrap discovery.
-const isDelegationList = (options) => options?.filter?.includeBackground === true;
+// Arch-1 B1: the directory-subscription call also carries filter.includeBackground but is a
+// subscribe call, not a delegation check — exclude it from the marker.
+const isDelegationList = (options) => options?.filter?.includeBackground === true && !options?.subscribe;
 
 const MINUTE = 60000;
 const readySettings = () => ({ status: 'ready', revision: 'r1', values: { ...DEFAULT_PREFERENCES } });
@@ -50,12 +52,19 @@ const treeSnapshot = (dir) => readdirSync(dir, { recursive: true, withFileTypes:
 // agents are hidden unless the request explicitly asks for them via filter.includeArchived /
 // filter.includeBackground (or top-level includeBackground). A stub that always returns them
 // would let tests pass on a branch production can never reach.
+// Arch-1 A1: the daemon also applies filter.labels (exact equality) and filter.statuses
+// server-side; the stub mirrors both so targeted-query tests exercise the real contract.
 const daemonLikeList = (entriesOrGetter) => async (options) => {
   const all = typeof entriesOrGetter === 'function' ? entriesOrGetter() : entriesOrGetter;
   const includeArchived = options?.filter?.includeArchived === true;
   const includeBackground = options?.filter?.includeBackground === true || options?.includeBackground === true;
+  const labels = options?.filter?.labels;
+  const statuses = options?.filter?.statuses;
   const entries = all.filter(({ agent }) =>
-    (includeArchived || !agent.archivedAt) && (includeBackground || agent.background !== true));
+    (includeArchived || !agent.archivedAt)
+    && (includeBackground || agent.background !== true)
+    && (!labels || Object.entries(labels).every(([key, value]) => agent.labels?.[key] === value))
+    && (!statuses || statuses.length === 0 || statuses.includes(agent.status)));
   return { entries, pageInfo: { hasMore: false, nextCursor: null } };
 };
 
@@ -108,10 +117,23 @@ function harness(options = {}) {
     },
   };
   const refs = options.refs ?? {};
+  // Arch-1 B1: when a directory stub is injected, subscribe calls return its controllable
+  // OwnedSubscription stand-in; every other list call goes to the normal page stub. Without a
+  // stub the host "does not support" directory subscriptions and the 30s tick keeps the fallback.
+  const baseListAgents = options.listAgents ?? (async () => emptyPage);
+  const listAgents = options.directory
+    ? async (opts) => {
+      if (opts?.subscribe) {
+        options.directory.requests.push(opts);
+        return { entries: [], pageInfo: { hasMore: false, nextCursor: null }, subscriptionId: 'dir-sub-1', subscription: options.directory.subscription };
+      }
+      return baseListAgents(opts);
+    }
+    : baseListAgents;
   const context = {
     paseo: {
       agents: {
-        list: options.listAgents ?? (async () => emptyPage),
+        list: listAgents,
         ref: (id) => {
           const behavior = refs[id] ?? {};
           const handle = {
@@ -220,6 +242,31 @@ const waitingOnRefs = (id, waitingOn = 0) => {
   };
 };
 const errorWithCode = (message, code) => Object.assign(new Error(message), { code });
+
+// ---- Arch-1 B1: controllable OwnedSubscription stand-in for the agent directory ----
+// Mirrors the SDK contract: subscribe(observer) with snapshot/update/error, release();
+// the harness returns it for agents.list({ subscribe: {} }) calls and records their options.
+const createDirectoryStub = () => {
+  const observers = new Set();
+  const state = {
+    requests: [],
+    released: 0,
+    subscription: {
+      subscriptionId: 'dir-sub-1',
+      subscribe(observer) { observers.add(observer); return () => observers.delete(observer); },
+      release() { state.released += 1; observers.clear(); return Promise.resolve(); },
+    },
+    emitUpdate(payload) { for (const observer of [...observers]) observer.update({ type: 'agent_update', payload }); },
+    emitSnapshot(entries = []) {
+      for (const observer of [...observers]) observer.snapshot({ entries, pageInfo: { hasMore: false, nextCursor: null }, subscriptionId: 'dir-sub-1' });
+    },
+    emitError(error = new Error('directory subscription lost')) { for (const observer of [...observers]) observer.error?.(error); },
+    observerCount() { return observers.size; },
+  };
+  return state;
+};
+const upsertFrame = (id, overrides = {}) => ({ kind: 'upsert', agent: { id, labels: {}, status: 'idle', waitingOn: 0, ...overrides } });
+const removeFrame = (agentId) => ({ kind: 'remove', agentId });
 
 test('registers every lifecycle listener through addHook only', () => {
   const h = harness();
@@ -413,24 +460,32 @@ test('completed turn is suppressed while a local child agent is running, but not
   }
 });
 
-test('a running local child on the second list page still suppresses the parent completion', async () => {
+test('Arch-1 A1: a running local child is found by ONE targeted labels+statuses query, no page walk', async () => {
+  const requests = [];
   const h = harness({
     settings: readySettings(),
-    listAgents: async (options) => options?.page?.cursor
-      ? {
-        entries: [{ agent: { id: 'child-page2', archivedAt: null, status: 'running', labels: { 'paseo.parent-agent-id': 'main-1' } } }],
-        pageInfo: { hasMore: false, nextCursor: null },
-      }
-      : {
-        entries: [{ agent: { id: 'unrelated', archivedAt: null, status: 'idle', labels: {} } }],
-        pageInfo: { hasMore: true, nextCursor: 'page-2' },
-      },
+    // Daemon-like: 1000 unrelated sessions exist, but the server-side filter returns only the
+    // caller's active children. The old implementation paged through everything; the new one
+    // must ask exactly once with the targeted filter.
+    listAgents: async (options) => {
+      requests.push(options);
+      return daemonLikeList([
+        { agent: { id: 'unrelated', archivedAt: null, status: 'running', labels: {} } },
+        { agent: { id: 'child-targeted', archivedAt: null, status: 'running', labels: { 'paseo.parent-agent-id': 'main-1' } } },
+      ])(options);
+    },
   });
   try {
     await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
     await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
     assert.equal(h.sendCalls.length, 0);
     assert.ok(h.logs.some((l) => l.includes('reason=local-child')));
+    const delegationRequests = requests.filter(isDelegationList);
+    assert.equal(delegationRequests.length, 1, 'exactly one targeted query, no pagination');
+    assert.deepEqual(delegationRequests[0].filter.labels, { 'paseo.parent-agent-id': 'main-1' });
+    assert.deepEqual(delegationRequests[0].filter.statuses, ['running', 'initializing']);
+    assert.equal(delegationRequests[0].filter.includeBackground, true);
+    assert.equal(delegationRequests[0].page, undefined);
   } finally {
     h.cleanup();
   }
@@ -1310,17 +1365,27 @@ test('a locally running child is caught by the list fallback without any private
   assert.deepEqual(none, { pending: false, source: 'none', childIds: [] });
 });
 
-test('hasPendingDelegations finds a running child on a later list page', async () => {
+test('Arch-1 A1: hasPendingDelegations finds a running child through the targeted filter without paging', async () => {
+  const requests = [];
   const result = await hasPendingDelegations({
     callerAgentId: 'main-1',
-    listAgents: async (options) => options?.page?.cursor
-      ? {
-        entries: [{ agent: { id: 'child-page2', archivedAt: null, status: 'running', labels: { 'paseo.parent-agent-id': 'main-1' } } }],
-        pageInfo: { hasMore: false, nextCursor: null },
-      }
-      : { entries: [], pageInfo: { hasMore: true, nextCursor: 'page-2' } },
+    listAgents: async (options) => {
+      requests.push(options);
+      // The daemon applies labels+statuses server-side: only the matching child comes back,
+      // even though thousands of other sessions exist.
+      return daemonLikeList([
+        { agent: { id: 'other-child', archivedAt: null, status: 'running', labels: { 'paseo.parent-agent-id': 'main-2' } } },
+        { agent: { id: 'child-targeted', archivedAt: null, status: 'initializing', labels: { 'paseo.parent-agent-id': 'main-1' } } },
+      ])(options);
+    },
   });
-  assert.deepEqual(result, { pending: true, source: 'local-child', childIds: ['child-page2'] });
+  assert.deepEqual(result, { pending: true, source: 'local-child', childIds: ['child-targeted'] });
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0].filter, {
+    labels: { 'paseo.parent-agent-id': 'main-1' },
+    statuses: ['running', 'initializing'],
+    includeBackground: true,
+  });
 });
 
 test('a running background child without a record still suppresses the parent completion', async () => {
@@ -1340,24 +1405,24 @@ test('a running background child without a record still suppresses the parent co
   }
 });
 
-test('the delegation check asks for background agents but never archived ones, on every list page', async () => {
+test('Arch-1 A1: the delegation check asks for background agents but never archived ones, in one targeted query', async () => {
   const requests = [];
   await hasPendingDelegations({
     callerAgentId: 'main-1',
     listAgents: async (options) => {
       requests.push(options);
-      return options?.page?.cursor
-        ? { entries: [], pageInfo: { hasMore: false, nextCursor: null } }
-        : { entries: [], pageInfo: { hasMore: true, nextCursor: 'page-2' } };
+      // A host that still reports hasMore must not trigger a page walk: the targeted filter
+      // already bounds the result to this parent's active children.
+      return { entries: [], pageInfo: { hasMore: true, nextCursor: 'page-2' } };
     },
   });
-  assert.equal(requests.length, 2);
-  for (const options of requests) {
-    // v2.1.2: archived children are never active local children, so requesting them
-    // (up to 10,000 records per check) only to discard them was pure overhead.
-    assert.equal(options.filter?.includeArchived, undefined);
-    assert.equal(options.filter?.includeBackground, true);
-  }
+  assert.equal(requests.length, 1, 'no pagination even when the host reports more pages');
+  // v2.1.2: archived children are never active local children, so requesting them
+  // (up to 10,000 records per check) only to discard them was pure overhead.
+  assert.equal(requests[0].filter?.includeArchived, undefined);
+  assert.equal(requests[0].filter?.includeBackground, true);
+  assert.deepEqual(requests[0].filter?.labels, { 'paseo.parent-agent-id': 'main-1' });
+  assert.deepEqual(requests[0].filter?.statuses, ['running', 'initializing']);
 });
 
 test('v2.1.2: an archived local child never suppresses the parent even when a stale snapshot lists it', async () => {
@@ -2131,5 +2196,262 @@ test('A-P1-2: the periodic prune releases vanished child turn state and keeps li
     } finally {
       h.cleanup();
     }
+  }
+});
+
+// ---- Arch-1 B1: event-driven deferred completion via the official directory subscription ----
+
+test('B1: the directory subscription is opened once with subscribe:{} + includeBackground, distinct from delegation checks', async () => {
+  const directory = createDirectoryStub();
+  const h = harness({ settings: readySettings(), directory });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await flush();
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't2' });
+    await flush();
+    assert.equal(directory.requests.length, 1, 'one subscription per plugin run, not per turn');
+    assert.deepEqual(directory.requests[0].subscribe, {});
+    assert.equal(directory.requests[0].filter?.includeBackground, true);
+    assert.equal(directory.observerCount(), 1);
+    assert.ok(!directory.requests.some(isDelegationList), 'the subscribe call is not a delegation check');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('B1: waitingOn reaching zero delivers the deferred completion immediately on the directory event, without any tick', async () => {
+  const { state, refs } = waitingOnRefs('main-1', 1);
+  const directory = createDirectoryStub();
+  const h = harness({ settings: readySettings(), refs, directory });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    await flush();
+    assert.equal(h.sendCalls.length, 0);
+    assert.ok(deferredLog(h, 't1'));
+
+    // The wait ends: the host dispatches the parent's agent_update (waitingOn change). Delivery
+    // is immediate — no 30s tick involved.
+    state.waitingOn = 0;
+    directory.emitUpdate(upsertFrame('main-1', { waitingOn: 0 }));
+    await flush();
+    assert.equal(h.sendCalls.length, 1, 'delivered by the event, not by a tick');
+    assert.equal(h.sendCalls[0].key, turnKey('t1'));
+    assert.equal(h.sendCalls[0].data.kind, 'finished');
+    assert.equal(h.sendCalls[0].open.agentId, 'main-1');
+    // Later ticks never repeat it.
+    await h.tick();
+    await h.tick();
+    assert.equal(h.sendCalls.length, 1);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('B1: while the directory subscription is healthy, the tick does not re-refresh pending sessions', async () => {
+  const { state, refs } = waitingOnRefs('main-1', 1);
+  const directory = createDirectoryStub();
+  const h = harness({ settings: readySettings(), refs, directory });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    await flush();
+    assert.ok(deferredLog(h, 't1'));
+    const refreshCalls = [];
+    const originalRefresh = refs['main-1'].refresh;
+    refs['main-1'].refresh = async () => { refreshCalls.push('main-1'); return originalRefresh(); };
+    // Still waiting: ticks must not poll the pending session while events cover delivery.
+    await h.tick();
+    await h.tick();
+    assert.equal(refreshCalls.length, 0, 'no repeated refresh() polling of the pending session');
+    assert.equal(h.sendCalls.length, 0);
+    // The event still delivers instantly.
+    state.waitingOn = 0;
+    directory.emitUpdate(upsertFrame('main-1', { waitingOn: 0 }));
+    await flush();
+    assert.equal(h.sendCalls.length, 1);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('B1: a child agent_update ending its run triggers the deferred parent pass (local-child fallback case)', async () => {
+  let entries = [
+    { agent: { id: 'child-1', archivedAt: null, status: 'running', labels: { 'paseo.parent-agent-id': 'main-1' } } },
+  ];
+  const { refs } = waitingOnRefs('main-1', 0);
+  const directory = createDirectoryStub();
+  const h = harness({ settings: readySettings(), refs, directory, listAgents: daemonLikeList(() => entries) });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    await flush();
+    assert.equal(h.sendCalls.length, 0);
+    assert.ok(h.logs.some((l) => l.includes('reason=local-child')));
+
+    // The child ends (not counted in waitingOn): its agent_update carries the parent label.
+    entries = [];
+    directory.emitUpdate(upsertFrame('child-1', { status: 'idle', labels: { 'paseo.parent-agent-id': 'main-1' } }));
+    await flush();
+    assert.equal(h.sendCalls.length, 1, 'the child event immediately re-checked and delivered the parent');
+    assert.equal(h.sendCalls[0].key, turnKey('t1'));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('B1: a remove frame for the deferred parent drops the entry (archived/deleted sessions never notify)', async () => {
+  const { state, refs } = waitingOnRefs('main-1', 1);
+  const directory = createDirectoryStub();
+  const h = harness({ settings: readySettings(), refs, directory });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    await flush();
+    assert.ok(deferredLog(h, 't1'));
+    directory.emitUpdate(removeFrame('main-1'));
+    await flush();
+    state.waitingOn = 0;
+    await h.tick();
+    await h.tick();
+    assert.equal(h.sendCalls.length, 0, 'the archived/deleted parent is never pushed');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('B1: a remove frame for a blocking child reconciles the deferred parent (remove carries no labels)', async () => {
+  let entries = [
+    { agent: { id: 'child-1', archivedAt: null, status: 'running', labels: { 'paseo.parent-agent-id': 'main-1' } } },
+  ];
+  const { refs } = waitingOnRefs('main-1', 0);
+  const directory = createDirectoryStub();
+  const h = harness({ settings: readySettings(), refs, directory, listAgents: daemonLikeList(() => entries) });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    await flush();
+    assert.equal(h.sendCalls.length, 0);
+    // The child is archived/deleted: only a remove frame arrives (no labels on it).
+    entries = [];
+    directory.emitUpdate(removeFrame('child-1'));
+    await flush();
+    assert.equal(h.sendCalls.length, 1, 'the full reconciliation pass delivered the parent');
+    assert.equal(h.sendCalls[0].key, turnKey('t1'));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('B1: reconnect snapshot replay reconciles waitingOn changes missed while disconnected', async () => {
+  const { state, refs } = waitingOnRefs('main-1', 1);
+  const directory = createDirectoryStub();
+  const h = harness({ settings: readySettings(), refs, directory });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    await flush();
+    assert.equal(h.sendCalls.length, 0);
+    // The wait ends while the transport is down: no update frame arrives. On reconnect the SDK
+    // re-issues the query and replays the FULL snapshot — the reconciliation must catch it.
+    state.waitingOn = 0;
+    directory.emitSnapshot();
+    await flush();
+    assert.equal(h.sendCalls.length, 1, 'the reconnect snapshot delivered the missed completion');
+    assert.equal(h.sendCalls[0].key, turnKey('t1'));
+    await h.tick();
+    assert.equal(h.sendCalls.length, 1, 'never pushed twice');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('B1: a subscription error falls back to the tick and a later bootstrap re-establishes it', async () => {
+  const { state, refs } = waitingOnRefs('main-1', 1);
+  const directory = createDirectoryStub();
+  const h = harness({ settings: readySettings(), refs, directory });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    await flush();
+    assert.equal(directory.requests.length, 1);
+    directory.emitError();
+    await flush();
+    assert.ok(h.logs.some((l) => l.includes('Agent directory subscription failed; falling back to the observation tick')));
+    // The tick is the fallback again: the wait ends and the next tick delivers.
+    state.waitingOn = 0;
+    await h.tick();
+    assert.equal(h.sendCalls.length, 1);
+    assert.equal(h.sendCalls[0].key, turnKey('t1'));
+    // A later main-session turn re-establishes the subscription (bounded retry, no tight loop).
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't2' });
+    await flush();
+    assert.equal(directory.requests.length, 2);
+    assert.equal(directory.observerCount(), 1);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('B1: a new turn still cancels the deferred completion before any directory event can push it', async () => {
+  const { state, refs } = waitingOnRefs('main-1', 1);
+  const directory = createDirectoryStub();
+  const h = harness({ settings: readySettings(), refs, directory });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    await flush();
+    assert.ok(deferredLog(h, 't1'));
+    state.waitingOn = 0;
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't2' });
+    directory.emitUpdate(upsertFrame('main-1', { waitingOn: 0 }));
+    await flush();
+    assert.equal(h.sendCalls.length, 0, 't1 is obsolete the moment t2 started');
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't2', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 1);
+    assert.equal(h.sendCalls[0].key, turnKey('t2'));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('B1: cleanup releases the directory subscription and observer; nothing delivers after stop', async () => {
+  const { state, refs } = waitingOnRefs('main-1', 1);
+  const directory = createDirectoryStub();
+  const h = harness({ settings: readySettings(), refs, directory });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    await flush();
+    assert.equal(directory.observerCount(), 1);
+    h.dispose();
+    assert.equal(directory.released, 1, 'the OwnedSubscription is released on stop');
+    assert.equal(directory.observerCount(), 0, 'the observer is removed on stop');
+    state.waitingOn = 0;
+    directory.emitUpdate(upsertFrame('main-1', { waitingOn: 0 }));
+    directory.emitSnapshot();
+    await flush();
+    await h.tick();
+    assert.equal(h.sendCalls.length, 0, 'a stopped plugin delivers nothing');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('B1: hosts without directory subscription support keep the 30s tick fallback (no regression)', async () => {
+  const { state, refs } = waitingOnRefs('main-1', 1);
+  // No directory stub: the default list stub answers subscribe calls without a subscription.
+  const h = harness({ settings: readySettings(), refs });
+  try {
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    await flush();
+    assert.ok(deferredLog(h, 't1'));
+    state.waitingOn = 0;
+    await h.tick();
+    assert.equal(h.sendCalls.length, 1, 'the tick still delivers when the host lacks the subscription');
+    assert.equal(h.sendCalls[0].key, turnKey('t1'));
+  } finally {
+    h.cleanup();
   }
 });

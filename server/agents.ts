@@ -6,8 +6,20 @@ export type AgentListPage<T> = {
 /** Options of `paseo.agents.list()` (fetch_agents_request) that this plugin uses. */
 export type AgentListOptions = {
   page?: { limit: number; cursor?: string };
-  /** The daemon hides archived and background agents unless the request explicitly includes them. */
-  filter?: { includeArchived?: boolean; includeBackground?: boolean };
+  /**
+   * The daemon hides archived and background agents unless the request explicitly includes them.
+   * labels/statuses are official server-side filters (fetch_agents_request.filter, exact label
+   * equality): a targeted delegation query asks for one parent's active children in a single call
+   * instead of paging through every session on the daemon.
+   */
+  filter?: {
+    includeArchived?: boolean;
+    includeBackground?: boolean;
+    labels?: Record<string, string>;
+    statuses?: ('error' | 'initializing' | 'idle' | 'running' | 'closed')[];
+  };
+  /** Directory subscription (agents.list({ subscribe: {} })): event-driven agent updates. */
+  subscribe?: Record<string, never>;
 };
 export type AgentListFn<T> = (options?: AgentListOptions) => Promise<AgentListPage<T>>;
 

@@ -12,8 +12,10 @@ import { notificationAllowed } from './shared/preferences.ts';
 
 export default function contribute(server: PluginServerContext) {
   // Delegation suppression reads the official agent snapshot (`waitingOn`) and the public agent
-  // list; no daemon-private files are read. Push delivery goes through server.notifications; no
-  // push tokens or server id are read.
+  // list (one targeted labels+statuses query); no daemon-private files are read. Deferred
+  // completions are delivered event-driven by the official agents.list({ subscribe: {} })
+  // directory subscription, with the 30s tick kept as the watchdog/fallback. Push delivery goes
+  // through server.notifications; no push tokens or server id are read.
   const preferences = server.registerSettings(notificationPreferences);
   const log = (message: string) => console.log(`[question-push] ${message}`);
   // One suppression log shape for both call sites: the host count when it decided, otherwise the
@@ -104,6 +106,152 @@ export default function contribute(server: PluginServerContext) {
       if (oldest !== undefined) pendingCompletions.delete(oldest);
     }
     pendingCompletions.set(entry.agent.id, entry);
+  };
+  // ---- Arch-1 B1: event-driven deferred-completion delivery -------------------------------
+  // One deferred-completion transaction, shared by the directory-subscription pass and the 30s
+  // fallback tick: epoch/watch guards, live refresh, archived/closed drop, running keep,
+  // authoritative delegation re-check, remove-before-notify. Identical semantics to v2.1.4.
+  const deliverDeferredCompletion = async (agentId: string): Promise<void> => {
+    const entry = pendingCompletions.get(agentId);
+    if (!entry || stopped) return;
+    // A newer turn (epoch moved / watched again) makes the deferred completion obsolete.
+    if (currentTurnEpoch(agentId) !== entry.epoch || watched.has(agentId)) { pendingCompletions.delete(agentId); return; }
+    const ref = entry.context.paseo.agents.ref(agentId);
+    // Archived/closed sessions are never notified. A live refresh is the most current snapshot;
+    // a refresh that throws is a transient read failure and the entry is kept for a later pass.
+    let snapshot = ref.current();
+    if (typeof ref.refresh === 'function') {
+      try { const refreshed = await ref.refresh(); if (refreshed?.agent) snapshot = refreshed.agent; } catch { /* transient: keep */ }
+    }
+    if (stopped) return;
+    if (currentTurnEpoch(agentId) !== entry.epoch || watched.has(agentId)) { pendingCompletions.delete(agentId); return; }
+    if (snapshot?.archivedAt || snapshot?.status === 'closed') { pendingCompletions.delete(agentId); return; }
+    // Still running without a new turn event: not a settled completion yet, look again later.
+    if (snapshot?.status === 'running' || snapshot?.status === 'initializing') return;
+    const delegations = await hasPendingDelegations({
+      callerAgentId: agentId,
+      handle: ref,
+      listAgents: (options) => entry.context.paseo.agents.list(options),
+      log,
+    });
+    if (stopped) return;
+    if (currentTurnEpoch(agentId) !== entry.epoch || watched.has(agentId)) { pendingCompletions.delete(agentId); return; }
+    if (delegations.pending) return;
+    // Remove BEFORE notifying: the notify awaits host reads, and a re-entrant pass must never
+    // pick the same entry up twice.
+    pendingCompletions.delete(agentId);
+    await notifier.notify({ agent: entry.agent, request: { id: entry.requestId, kind: 'finished', preview: entry.preview } });
+  };
+  // Coalesced pass scheduler: directory events (and reconnect snapshots) request targets; one
+  // microtask-coalesced, mutex-guarded pass drains them. Bounded by the pendingCompletions cap.
+  let directoryPassQueued = false;
+  let directoryPassRunning = false;
+  let directoryPassAll = false;
+  const directoryPassTargets = new Set<string>();
+  const scheduleDirectoryPass = (agentId?: string) => {
+    if (stopped || pendingCompletions.size === 0) return;
+    if (agentId === undefined) directoryPassAll = true; else directoryPassTargets.add(agentId);
+    if (directoryPassQueued || directoryPassRunning) return;
+    directoryPassQueued = true;
+    queueMicrotask(() => { void runDirectoryPass(); });
+  };
+  const runDirectoryPass = async () => {
+    directoryPassQueued = false;
+    if (stopped || directoryPassRunning) return;
+    directoryPassRunning = true;
+    try {
+      while (!stopped && (directoryPassAll || directoryPassTargets.size > 0)) {
+        const all = directoryPassAll;
+        const targets = all ? [...pendingCompletions.keys()] : [...directoryPassTargets];
+        directoryPassAll = false;
+        directoryPassTargets.clear();
+        for (const id of targets) {
+          if (stopped) break;
+          if (!pendingCompletions.has(id)) continue;
+          await deliverDeferredCompletion(id);
+        }
+      }
+    } finally { directoryPassRunning = false; }
+  };
+  // Official directory subscription (agents.list({ subscribe: {} })). The host routes agent_update
+  // frames to it: upsert carries the full snapshot (waitingOn/labels/status), remove fires when an
+  // agent is archived/deleted or leaves the query. On reconnect the SDK re-issues the query and
+  // replays a FULL snapshot — the reconciliation pass below catches any waitingOn change missed
+  // while disconnected. Structural type only: no @getpaseo/client import (SDK-derived context).
+  type DirectorySubscription = {
+    subscribe(observer: {
+      snapshot(snapshot: unknown): void;
+      update(message: { type: string; payload?: unknown }): void;
+      error?(error: unknown): void;
+    }): () => void;
+    release(): Promise<void>;
+  };
+  let directorySubscription: DirectorySubscription | null = null;
+  let directoryObserverCleanup: (() => void) | null = null;
+  let directoryHealthy = false;
+  let directoryAttemptInFlight = false;
+  let directoryUnsupported = false;
+  const handleDirectoryMessage = (message: { type: string; payload?: unknown }) => {
+    if (stopped || message.type !== 'agent_update' || pendingCompletions.size === 0) return;
+    const payload = message.payload as { kind?: unknown; agent?: { id?: unknown; labels?: unknown }; agentId?: unknown } | null | undefined;
+    if (!payload || typeof payload !== 'object') return;
+    if (payload.kind === 'upsert') {
+      const agent = payload.agent;
+      const id = agent && typeof agent.id === 'string' ? agent.id : null;
+      // The deferred parent itself settled (waitingOn reached zero / status changed).
+      if (id && pendingCompletions.has(id)) scheduleDirectoryPass(id);
+      // A child of a deferred parent changed: its end may clear the parent's last block.
+      const labels = agent?.labels;
+      const parent = labels && typeof labels === 'object' ? (labels as Record<string, unknown>)['paseo.parent-agent-id'] : undefined;
+      if (typeof parent === 'string' && pendingCompletions.has(parent)) scheduleDirectoryPass(parent);
+    } else if (payload.kind === 'remove') {
+      const id = typeof payload.agentId === 'string' ? payload.agentId : null;
+      if (id && pendingCompletions.has(id)) {
+        // Archived/deleted parent: never notified again (the tick's terminal rule, event-driven).
+        pendingCompletions.delete(id);
+        return;
+      }
+      // The removed agent may have been a blocking child of a deferred parent (remove frames
+      // carry no labels): reconcile every deferred entry, bounded by the queue cap.
+      scheduleDirectoryPass();
+    }
+  };
+  const ensureDirectorySubscription = (context: PluginHookContext) => {
+    if (stopped || directorySubscription || directoryAttemptInFlight || directoryUnsupported) return;
+    directoryAttemptInFlight = true;
+    void context.paseo.agents.list({ subscribe: {}, filter: { includeBackground: true } }).then((result) => {
+      directoryAttemptInFlight = false;
+      if (stopped) { void result.subscription?.release().catch(() => {}); return; }
+      if (!result.subscription) {
+        // Host without directory-subscription support: the 30s tick keeps the deferred fallback.
+        directoryUnsupported = true;
+        return;
+      }
+      directorySubscription = result.subscription;
+      directoryObserverCleanup = result.subscription.subscribe({
+        snapshot: () => {
+          // Full snapshot replay on (re)connect: reconcile every deferred entry so a waitingOn
+          // change missed while disconnected is never lost.
+          directoryHealthy = true;
+          scheduleDirectoryPass();
+        },
+        update: handleDirectoryMessage,
+        error: () => {
+          // The SDK releases a failed subscription; detach our observer explicitly too (idempotent)
+          // so no stale listener survives. A later bootstrap re-establishes the subscription and
+          // the 30s tick covers delivery meanwhile.
+          directoryHealthy = false;
+          directoryObserverCleanup?.();
+          directoryObserverCleanup = null;
+          directorySubscription = null;
+          log('Agent directory subscription failed; falling back to the observation tick');
+        },
+      });
+      directoryHealthy = true;
+    }).catch(() => {
+      directoryAttemptInFlight = false;
+      // Transient list failure: a later bootstrap retries; the tick covers delivery meanwhile.
+    });
   };
   // v2.1.4 QP-4: endedAgents/revisions are otherwise only released by the FIRST bootstrap list
   // (once per plugin run) or by a session's next turn/archive, so on a long-running daemon they
@@ -232,6 +380,8 @@ export default function contribute(server: PluginServerContext) {
   const bootstrap = (context: PluginHookContext) => {
     // v2.1.4: remembered for the periodic prune below, which needs a context able to list agents.
     lastBootstrapContext = context;
+    // Arch-1 B1: event-driven deferred delivery rides the official directory subscription.
+    ensureDirectorySubscription(context);
     if (initialized) return;
     initialized = true;
     const before = new Map(revisions);
@@ -417,40 +567,15 @@ export default function contribute(server: PluginServerContext) {
     if (checking || stopped) return;
     checking = true;
     try {
-    // v2.1.4 QP-1/QP-2: deliver completions that were deferred while the session was waiting on
-    // work it started. One pass per tick, under the same `checking` mutex as the stall sweep.
-    if (pendingCompletions.size > 0) {
-      for (const [agentId, entry] of [...pendingCompletions.entries()]) {
+    // v2.1.4 QP-1/QP-2 + Arch-1 B1: deliver completions deferred while the session was waiting on
+    // work it started. When the official directory subscription is healthy, delivery is
+    // event-driven (waitingOn reaching zero triggers an immediate pass) and the tick does NOT
+    // re-refresh pending sessions; the tick pass is the fallback for hosts without the
+    // subscription or while it is unhealthy/disconnected. Same `checking` mutex as the stall sweep.
+    if (pendingCompletions.size > 0 && !directoryHealthy) {
+      for (const agentId of [...pendingCompletions.keys()]) {
         if (stopped) break;
-        // A newer turn (epoch moved / watched again) makes the deferred completion obsolete.
-        if (currentTurnEpoch(agentId) !== entry.epoch || watched.has(agentId)) { pendingCompletions.delete(agentId); continue; }
-        const ref = entry.context.paseo.agents.ref(agentId);
-        // Archived/closed sessions are never notified. A live refresh is the most current
-        // snapshot; a refresh that throws is treated as a transient read failure (the daemon
-        // gives no documented "not found" code to tell apart from a hiccup) and the entry is
-        // kept for a later tick — the periodic prune below is the safety net for vanished sessions.
-        let snapshot = ref.current();
-        if (typeof ref.refresh === 'function') {
-          try { const refreshed = await ref.refresh(); if (refreshed?.agent) snapshot = refreshed.agent; } catch { /* transient: keep */ }
-        }
-        if (stopped) break;
-        if (currentTurnEpoch(agentId) !== entry.epoch || watched.has(agentId)) { pendingCompletions.delete(agentId); continue; }
-        if (snapshot?.archivedAt || snapshot?.status === 'closed') { pendingCompletions.delete(agentId); continue; }
-        // Still running without a new turn event: not a settled completion yet, look again next tick.
-        if (snapshot?.status === 'running' || snapshot?.status === 'initializing') continue;
-        const delegations = await hasPendingDelegations({
-          callerAgentId: agentId,
-          handle: ref,
-          listAgents: (options) => entry.context.paseo.agents.list(options),
-          log,
-        });
-        if (stopped) break;
-        if (currentTurnEpoch(agentId) !== entry.epoch || watched.has(agentId)) { pendingCompletions.delete(agentId); continue; }
-        if (delegations.pending) continue;
-        // Remove BEFORE notifying: the notify awaits host reads, and a re-entrant pass must
-        // never pick the same entry up twice.
-        pendingCompletions.delete(agentId);
-        await notifier.notify({ agent: entry.agent, request: { id: entry.requestId, kind: 'finished', preview: entry.preview } });
+        await deliverDeferredCompletion(agentId);
       }
       if (stopped) return;
     }
@@ -514,6 +639,14 @@ export default function contribute(server: PluginServerContext) {
     clearInterval(timer);
     for (const remove of hookRemovers) remove();
     for (const id of watched.keys()) stopWatching(id);
+    // Arch-1 B1: release the directory subscription and its observer; nothing delivers after stop.
+    directoryHealthy = false;
+    directoryObserverCleanup?.();
+    directoryObserverCleanup = null;
+    void directorySubscription?.release().catch(() => {});
+    directorySubscription = null;
+    directoryPassTargets.clear();
+    directoryPassAll = false;
     lastStartedTurnId.clear();
     endedAgents.clear();
     revisions.clear();

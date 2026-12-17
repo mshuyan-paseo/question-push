@@ -1,4 +1,4 @@
-import { collectAllAgentPages, type AgentListFn } from './agents.ts';
+import type { AgentListFn } from './agents.ts';
 
 /** Minimal agent shape needed to spot a running local child; a subset of `paseo.agents.list()` entries. */
 export type DelegationAgentEntry = {
@@ -83,10 +83,14 @@ export function hasActiveLocalChildAgent(entries: readonly DelegationAgentEntry[
  * Detects whether a main session is still waiting for work it started. The host's official
  * `waitingOn` count is authoritative: a positive count covers background tasks, PR monitors and
  * pending local and cross-host child sessions. Only when it is absent or zero does the plugin
- * fall back to every page of `paseo.agents.list()`; that catches a locally running child the host
- * count does not expose (a local child that is not counted in the host's `waitingOn`). Both reads fail
- * open: a failed snapshot read falls back to the cached snapshot, and a failed list simply stops
- * the fallback from suppressing the parent.
+ * fall back to ONE targeted `paseo.agents.list()` query with official server-side
+ * `labels + statuses` filters (Arch-1 A1): the daemon matches the parent label by exact equality
+ * and only returns running/initializing children, replacing the old O(all sessions) page walk.
+ * That catches a locally running child the host count does not expose (a local child that is not
+ * counted in the host's `waitingOn`). Both reads fail open: a failed snapshot read falls back to
+ * the cached snapshot, and a failed list simply stops the fallback from suppressing the parent.
+ * The client-side `isActiveLocalChild` re-check is kept as defense in depth (archived rejection
+ * and whitespace tolerance for extremely dirty label data the exact server match would drop).
  */
 export async function hasPendingDelegations(options: {
   callerAgentId: string;
@@ -106,19 +110,20 @@ export async function hasPendingDelegations(options: {
 
   let entries: readonly DelegationAgentEntry[] | undefined;
   if (options.listAgents) {
-    const listAgents = options.listAgents;
-    // The daemon's default discovery hides background agents; a running background
-    // child would otherwise be missed. Ask for background agents explicitly on every
-    // page (fetch_agents_request filter) and rely on status to judge whether each
-    // child has ended. Archived children are NOT requested: an archived child is never
-    // an active local child (isActiveLocalChild rejects archivedAt), so pulling up to
-    // 10,000 archived records per check only to discard them was pure overhead.
-    const listAllStates: AgentListFn<DelegationAgentEntry> = (pageOptions) => listAgents({
-      ...pageOptions,
-      filter: { ...pageOptions?.filter, includeBackground: true },
-    });
     try {
-      entries = await collectAllAgentPages(listAllStates);
+      // One targeted query: the daemon filters by the official parent label (exact equality)
+      // and active statuses server-side. Background children are included explicitly (the
+      // default discovery hides them); archived children are never requested (an archived
+      // child is never an active local child). No page walk: the filter bounds the result
+      // to this parent's active children instead of every session on the daemon.
+      const result = await options.listAgents({
+        filter: {
+          labels: { 'paseo.parent-agent-id': options.callerAgentId },
+          statuses: ['running', 'initializing'],
+          includeBackground: true,
+        },
+      });
+      entries = result.entries;
     } catch (error) {
       log?.(`agents.list failed during delegation check; code=${errorCode(error)}`);
     }
