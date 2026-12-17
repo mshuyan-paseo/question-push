@@ -22,7 +22,8 @@ import ts from 'typescript';
  *   U5a: a Fragment reaching a SettingsCard child slot (directly, via conditionals or a .map
  *       callback) must not carry two or more elements — the host SettingsCard draws dividers
  *       only between DIRECT children (Children.toArray flattens arrays, not Fragments or
- *       components; Paseo v0.20.3 packages/app/src/components/settings/index.tsx, COMMON §5.1).
+ *       components; Paseo v0.20.3 packages/app/src/components/settings/index.tsx, COMMON §5.1;
+ *       re-verified unchanged on Paseo v0.21.5 via the desktop web bundle SettingsCard).
  *
  * Removed in v3 (do NOT re-add; the runtime G2 check covers these classes by construction):
  *   U2 "nearest JSX element ancestor" heuristic — false-positived legal patterns
