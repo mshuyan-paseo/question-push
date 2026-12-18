@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import test from 'node:test';
@@ -37,7 +38,11 @@ const deferred = () => {
   const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
   return { promise, resolve, reject };
 };
-const flush = () => new Promise((resolve) => setImmediate(resolve));
+// v2.3.0: the notify path now includes a real libuv fs read (the direct-push store fallback
+// reads PASEO_HOME/server-id), whose completion is processed in the poll phase. Two nested
+// setImmediates span a full event-loop turn (check → timers → poll → check), so the fs hop
+// and its microtask continuation always land before assertions — still no wall-clock sleeps.
+const flush = () => new Promise((resolve) => setImmediate(() => setImmediate(resolve)));
 // A main agent whose synchronous snapshot has no labels forces resolveIdentity to await refresh().
 const cacheMissRefs = (id, gate) => ({
   [id]: { current: () => ({ labels: null, pendingPermissions: [] }), refresh: () => gate.promise },
@@ -71,6 +76,12 @@ const daemonLikeList = (entriesOrGetter) => async (options) => {
 function harness(options = {}) {
   // A scratch directory the no-file-write assertions snapshot; the plugin must not use it.
   const home = mkdtempSync(join(tmpdir(), 'question-push-hooks-'));
+  // v2.3.0: isolate the direct-push module from the real host ~/.paseo. The scratch home holds
+  // no push-tokens.json/server-id unless a test writes synthetic ones, so direct push falls back
+  // to the official channel and every existing assertion keeps its meaning. cleanup() restores
+  // the previous PASEO_HOME exactly (including deleting it when it was unset).
+  const originalPaseoHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
 
   // Controllable clock so stall thresholds can be crossed without waiting.
   let now = 1_700_000_000_000;
@@ -95,6 +106,22 @@ function harness(options = {}) {
   console.log = (...args) => { logs.push(args.map(String).join(' ')); };
   const sendCalls = [];
   const settingsState = options.settings ?? { status: 'invalid', revision: 'r0', error: 'settings unavailable' };
+  // v2.3.0: the direct-push store read inside notify is real libuv fs I/O whose completion can
+  // land many event-loop turns after dispatch (measured 1-11 turns on Windows). Every notify
+  // that reaches that read ends in a captured log line. Each settle round awaits a REAL fs
+  // barrier on the same scratch home: libuv's threadpool queue is FIFO, so the barrier (queued
+  // after the plugin's reads, same ENOENT cost class) completes only after them; a following
+  // setImmediate turn drains the microtask continuations. Rounds repeat until logs+sendCalls
+  // stay stable — bounded, never a wall-clock sleep.
+  const settle = async () => {
+    let lastSig = -1; let stable = 0;
+    for (let i = 0; i < 60 && stable < 3; i += 1) {
+      await readFile(join(home, 'server-id'), 'utf8').catch(() => {});
+      await new Promise((resolve) => setImmediate(resolve));
+      const sig = logs.length * 10000 + sendCalls.length;
+      if (sig === lastSig) stable += 1; else { stable = 0; lastSig = sig; }
+    }
+  };
   const server = {
     registerSettings: () => ({
       read: async () => settingsState,
@@ -178,7 +205,10 @@ function harness(options = {}) {
     async tick() {
       assert.ok(timerCallback, 'observation timer must exist');
       await timerCallback();
+      // Stall alerts notify fire-and-forget; drain the direct-push fs hop before asserting.
+      await settle();
     },
+    settle,
     timerCleared: () => timerCleared,
     dispose: disposeOnce,
     async fire(name, payload) {
@@ -198,6 +228,8 @@ function harness(options = {}) {
       Date.now = originalDateNow;
       globalThis.setInterval = originalSetInterval;
       globalThis.clearInterval = originalClearInterval;
+      if (originalPaseoHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = originalPaseoHome;
       rmSync(home, { recursive: true, force: true });
     },
   };
@@ -2234,7 +2266,7 @@ test('B1: waitingOn reaching zero delivers the deferred completion immediately o
     // is immediate — no 30s tick involved.
     state.waitingOn = 0;
     directory.emitUpdate(upsertFrame('main-1', { waitingOn: 0 }));
-    await flush();
+    await h.settle();
     assert.equal(h.sendCalls.length, 1, 'delivered by the event, not by a tick');
     assert.equal(h.sendCalls[0].key, turnKey('t1'));
     assert.equal(h.sendCalls[0].data.kind, 'finished');
@@ -2268,7 +2300,7 @@ test('B1: while the directory subscription is healthy, the tick does not re-refr
     // The event still delivers instantly.
     state.waitingOn = 0;
     directory.emitUpdate(upsertFrame('main-1', { waitingOn: 0 }));
-    await flush();
+    await h.settle();
     assert.equal(h.sendCalls.length, 1);
   } finally {
     h.cleanup();
@@ -2292,7 +2324,7 @@ test('B1: a child agent_update ending its run triggers the deferred parent pass 
     // The child ends (not counted in waitingOn): its agent_update carries the parent label.
     entries = [];
     directory.emitUpdate(upsertFrame('child-1', { status: 'idle', labels: { 'paseo.parent-agent-id': 'main-1' } }));
-    await flush();
+    await h.settle();
     assert.equal(h.sendCalls.length, 1, 'the child event immediately re-checked and delivered the parent');
     assert.equal(h.sendCalls[0].key, turnKey('t1'));
   } finally {
@@ -2335,7 +2367,7 @@ test('B1: a remove frame for a blocking child reconciles the deferred parent (re
     // The child is archived/deleted: only a remove frame arrives (no labels on it).
     entries = [];
     directory.emitUpdate(removeFrame('child-1'));
-    await flush();
+    await h.settle();
     assert.equal(h.sendCalls.length, 1, 'the full reconciliation pass delivered the parent');
     assert.equal(h.sendCalls[0].key, turnKey('t1'));
   } finally {
@@ -2356,7 +2388,7 @@ test('B1: reconnect snapshot replay reconciles waitingOn changes missed while di
     // re-issues the query and replays the FULL snapshot — the reconciliation must catch it.
     state.waitingOn = 0;
     directory.emitSnapshot();
-    await flush();
+    await h.settle();
     assert.equal(h.sendCalls.length, 1, 'the reconnect snapshot delivered the missed completion');
     assert.equal(h.sendCalls[0].key, turnKey('t1'));
     await h.tick();
@@ -2405,7 +2437,7 @@ test('B1: a new turn still cancels the deferred completion before any directory 
     state.waitingOn = 0;
     await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't2' });
     directory.emitUpdate(upsertFrame('main-1', { waitingOn: 0 }));
-    await flush();
+    await h.settle();
     assert.equal(h.sendCalls.length, 0, 't1 is obsolete the moment t2 started');
     await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't2', outcome: { kind: 'completed' } });
     assert.equal(h.sendCalls.length, 1);
@@ -2430,7 +2462,7 @@ test('B1: cleanup releases the directory subscription and observer; nothing deli
     state.waitingOn = 0;
     directory.emitUpdate(upsertFrame('main-1', { waitingOn: 0 }));
     directory.emitSnapshot();
-    await flush();
+    await h.settle();
     await h.tick();
     assert.equal(h.sendCalls.length, 0, 'a stopped plugin delivers nothing');
   } finally {
@@ -2452,6 +2484,150 @@ test('B1: hosts without directory subscription support keep the 30s tick fallbac
     assert.equal(h.sendCalls.length, 1, 'the tick still delivers when the host lacks the subscription');
     assert.equal(h.sendCalls[0].key, turnKey('t1'));
   } finally {
+    h.cleanup();
+  }
+});
+
+// ---- v2.3.0: direct mobile push end-to-end through the real lifecycle hooks ----
+// Synthetic push-tokens.json + server-id in the isolated PASEO_HOME scratch dir, and a
+// temporary globalThis.fetch replacement restored in finally. No real token, no real network.
+
+const EXPO_URL = 'https://exp.host/--/api/v2/push/send';
+const writePushFixture = (home, subscriptions, serverId = 'srv_fixture') => {
+  writeFileSync(join(home, 'server-id'), serverId);
+  writeFileSync(join(home, 'push-tokens.json'), JSON.stringify({ subscriptions }, null, 2) + '\n');
+};
+const expoSubscription = (token, overrides = {}) => ({ token, expiresAt: '2030-01-01T00:00:00.000Z', ...overrides });
+const okExpoResponse = (init) => ({ ok: true, status: 200, json: async () => ({ data: JSON.parse(init.body).map(() => ({ status: 'ok' })) }) });
+
+test('v2.3.0: a completed turn with alwaysPushMobile=true pushes the native payload directly and skips the official channel', async () => {
+  const h = harness({ settings: readySettings() });
+  const originalFetch = globalThis.fetch;
+  const fetchCalls = [];
+  globalThis.fetch = async (url, init) => {
+    fetchCalls.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+    return okExpoResponse(init);
+  };
+  try {
+    writePushFixture(h.home, [expoSubscription('ExponentPushToken[fixture-hooks-A]')]);
+    const before = treeSnapshot(h.home);
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(h.sendCalls.length, 0, 'direct success never doubles through server.notifications.send');
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].url, EXPO_URL);
+    assert.equal(fetchCalls[0].headers.Authorization, undefined);
+    const msg = fetchCalls[0].body[0];
+    assert.equal(msg.to, 'ExponentPushToken[fixture-hooks-A]');
+    assert.equal(msg.sound, 'default');
+    assert.equal(msg.priority, 'high');
+    assert.equal(msg.data.kind, 'plugin');
+    assert.equal(msg.data.serverId, 'srv_fixture');
+    assert.equal(msg.data.pluginId, 'question-push');
+    assert.ok(typeof msg.data.notificationId === 'string' && msg.data.notificationId.length > 0);
+    assert.deepEqual(msg.data.open, { type: 'agent', agentId: 'main-1' });
+    assert.deepEqual(msg.data.data, { kind: 'finished' });
+    assert.ok(h.logs.some((l) => l.includes('Delivered finished notification via direct mobile push; delivered=1; failed=0; agent=main-1')));
+    assert.deepEqual(treeSnapshot(h.home), before, 'zero file writes into the paseo home');
+  } finally {
+    globalThis.fetch = originalFetch;
+    h.cleanup();
+  }
+});
+
+test('v2.3.0: a failed turn pushes the real error body directly with data.kind=error', async () => {
+  const h = harness({ settings: readySettings() });
+  const originalFetch = globalThis.fetch;
+  const fetchCalls = [];
+  globalThis.fetch = async (url, init) => {
+    fetchCalls.push({ url, body: JSON.parse(init.body) });
+    return okExpoResponse(init);
+  };
+  try {
+    writePushFixture(h.home, [expoSubscription('ExponentPushToken[fixture-hooks-A]')]);
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'failed', error: { message: 'provider crashed' } } });
+    assert.equal(h.sendCalls.length, 0);
+    assert.equal(fetchCalls.length, 1);
+    const msg = fetchCalls[0].body[0];
+    assert.equal(msg.data.data.kind, 'error');
+    assert.equal(msg.data.pluginId, 'question-push');
+    assert.ok(msg.body.includes('provider crashed'));
+    assert.ok(h.logs.some((l) => l.includes('Delivered error notification via direct mobile push')));
+  } finally {
+    globalThis.fetch = originalFetch;
+    h.cleanup();
+  }
+});
+
+test('v2.3.0: a stall alert from the observation tick pushes directly with data.kind=stalled', async () => {
+  const h = harness({ settings: readySettings() });
+  const originalFetch = globalThis.fetch;
+  const fetchCalls = [];
+  globalThis.fetch = async (url, init) => {
+    fetchCalls.push({ url, body: JSON.parse(init.body) });
+    return okExpoResponse(init);
+  };
+  try {
+    writePushFixture(h.home, [expoSubscription('ExponentPushToken[fixture-hooks-A]')]);
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    h.advance(21 * MINUTE);
+    await h.tick();
+    for (let i = 0; i < 200 && fetchCalls.length === 0; i += 1) await flush();
+    assert.equal(h.sendCalls.length, 0);
+    assert.equal(fetchCalls.length, 1);
+    const msg = fetchCalls[0].body[0];
+    assert.equal(msg.data.data.kind, 'stalled');
+    assert.deepEqual(msg.data.open, { type: 'agent', agentId: 'main-1' });
+    assert.ok(msg.body.includes('20 分钟没有新输出'));
+    assert.ok(h.logs.some((l) => l.includes('Delivered stalled notification via direct mobile push')));
+  } finally {
+    globalThis.fetch = originalFetch;
+    h.cleanup();
+  }
+});
+
+test('v2.3.0: alwaysPushMobile=false keeps the official channel and never fetches Expo', async () => {
+  const h = harness({ settings: { status: 'ready', revision: 'r1', values: { ...DEFAULT_PREFERENCES, alwaysPushMobile: false } } });
+  const originalFetch = globalThis.fetch;
+  const fetchCalls = [];
+  globalThis.fetch = async (url, init) => {
+    fetchCalls.push({ url, body: JSON.parse(init.body) });
+    return okExpoResponse(init);
+  };
+  try {
+    writePushFixture(h.home, [expoSubscription('ExponentPushToken[fixture-hooks-A]')]);
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(fetchCalls.length, 0, 'the direct channel stays untouched when the toggle is off');
+    assert.equal(h.sendCalls.length, 1);
+    assert.equal(h.sendCalls[0].data.kind, 'finished');
+    assert.ok(h.logs.some((l) => l.includes('Delivered finished notification; agent=main-1')));
+    assert.ok(!h.logs.some((l) => l.includes('direct mobile push')));
+  } finally {
+    globalThis.fetch = originalFetch;
+    h.cleanup();
+  }
+});
+
+test('v2.3.0: without a token file the hooks fall back to the official channel with zero file writes', async () => {
+  const h = harness({ settings: readySettings() });
+  const originalFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  globalThis.fetch = async () => { fetchCalls += 1; throw new Error('must not fetch without tokens'); };
+  try {
+    // A valid server-id but no push-tokens.json: the store fallback reason is no-token-file.
+    writeFileSync(join(h.home, 'server-id'), 'srv_fixture');
+    const before = treeSnapshot(h.home);
+    await h.fire('agent.turn.before', { agent: agent('main-1'), turnId: 't1' });
+    await h.fire('agent.turn.after', { agent: agent('main-1'), turnId: 't1', outcome: { kind: 'completed' } });
+    assert.equal(fetchCalls, 0, 'the store fallback happens before any network I/O');
+    assert.equal(h.sendCalls.length, 1);
+    assert.ok(h.logs.some((l) => l.includes('Direct mobile push fallback (no-token-file); using host channel; kind=finished; agent=main-1')));
+    assert.ok(h.logs.some((l) => l.includes('Delivered finished notification; agent=main-1')));
+    assert.deepEqual(treeSnapshot(h.home), before, 'the fallback path writes nothing');
+  } finally {
+    globalThis.fetch = originalFetch;
     h.cleanup();
   }
 });

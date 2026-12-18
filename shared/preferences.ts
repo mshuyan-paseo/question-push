@@ -1,5 +1,5 @@
 export const DEFAULT_PREFERENCES = {
-  enabled: true, completed: true, failed: true, stalled: true, stallMinutes: 20,
+  enabled: true, completed: true, failed: true, stalled: true, stallMinutes: 20, alwaysPushMobile: true,
 };
 export type NotificationPreferences = typeof DEFAULT_PREFERENCES;
 export type ToggleKey = Exclude<keyof NotificationPreferences, 'stallMinutes'>;

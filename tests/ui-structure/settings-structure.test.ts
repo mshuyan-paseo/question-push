@@ -69,6 +69,10 @@ test("default preferences: structure clean, category switches present", async ()
   assert.ok(byTestId(renderer, "notification-completed"));
   assert.ok(byTestId(renderer, "notification-failed"));
   assert.ok(byTestId(renderer, "notification-stalled"));
+  // v2.3.0: the direct-push toggle renders by default and defaults to ON.
+  const alwaysPush = byTestId(renderer, "notification-alwaysPushMobile");
+  assert.equal(alwaysPush.props.value, true);
+  assert.equal(alwaysPush.props.label, "始终推送到手机");
   await unmountStructure(renderer);
 });
 
@@ -89,6 +93,7 @@ test("delivery off (enabled=false): category switches disabled, structure clean"
   assert.equal(byTestId(renderer, "notification-completed").props.disabled, true);
   assert.equal(byTestId(renderer, "notification-stalled").props.disabled, true);
   assert.equal(byTestId(renderer, "notification-enabled").props.disabled, false);
+  assert.equal(byTestId(renderer, "notification-alwaysPushMobile").props.disabled, true);
   await unmountStructure(renderer);
 });
 
@@ -147,5 +152,20 @@ test("interaction: change stall minutes saves the new value, structure clean", a
   assertCleanStructure(renderer.toJSON());
   assert.equal(saved.length, 1);
   assert.equal(saved[0].stallMinutes, 60);
+  await unmountStructure(renderer);
+});
+
+test("interaction: toggle alwaysPushMobile off saves the new value, structure clean", async () => {
+  resetHarness();
+  const saved: any[] = [];
+  harness.settingsOverride = ready(fullValues, { save: async (values: any) => { saved.push(values); return true; } });
+  const renderer = await renderStructure(h(NotificationSettings, props));
+  assert.equal(byTestId(renderer, "notification-alwaysPushMobile").props.value, true);
+  await act(async () => {
+    byTestId(renderer, "notification-alwaysPushMobile").props.onValueChange(false);
+  });
+  assertCleanStructure(renderer.toJSON());
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].alwaysPushMobile, false);
   await unmountStructure(renderer);
 });

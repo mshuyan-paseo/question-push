@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import { createNotifier, errorFingerprint, isMainAgent, notificationKey } from '../server/notify.ts';
 import { DEFAULT_PREFERENCES, notificationAllowed } from '../shared/preferences.ts';
-import { migrateNotifications } from '../shared/settings.ts';
+import { migrateNotifications, notificationPreferences } from '../shared/settings.ts';
 
 const mainAgent = (overrides = {}) => ({
   id: 'main-agent', workspaceId: 'workspace', title: 'Main', parentAgentId: null, ...overrides,
@@ -276,4 +276,168 @@ test('settings migration drops question/approval toggles and unsupported stored 
     stalled: true,
     stallMinutes: 30,
   });
+});
+
+// ---- v2.3.0: directMobile integration into createNotifier ----
+
+function directNotifierProbe(options = {}) {
+  const sent = [];
+  const logs = [];
+  const directCalls = [];
+  let results = options.directResults ?? [{ status: 'sent', deliveredCount: 1, failedCount: 0 }];
+  let enabled = options.directEnabled ?? true;
+  const notifier = createNotifier({
+    send: async (input) => {
+      sent.push(input);
+      if (options.throwOnHostSend) throw new Error('daemon offline');
+      return options.hostResult ?? { status: 'sent', notificationId: 'n-1' };
+    },
+    log: (message) => logs.push(message),
+    isEnabled: options.isEnabled ?? (async () => true),
+    retryDelayMs: options.retryDelayMs ?? 0,
+    directMobile: {
+      isEnabled: async () => enabled,
+      send: async (input, signal) => {
+        directCalls.push({ input, signal });
+        const list = Array.isArray(results) ? results : [results];
+        return list[Math.min(directCalls.length - 1, list.length - 1)];
+      },
+    },
+  });
+  return { notifier, sent, logs, directCalls, setEnabled: (value) => { enabled = value; } };
+}
+
+const directEvent = { agent: mainAgent(), request: { id: 'turn:1', kind: 'finished', preview: 'done' } };
+
+test('direct mobile success skips the official channel and remember blocks a second push', async () => {
+  const probe = directNotifierProbe();
+  await probe.notifier.notify(directEvent);
+  await probe.notifier.notify(directEvent);
+  assert.equal(probe.directCalls.length, 1);
+  assert.equal(probe.sent.length, 0, 'a delivered direct push never doubles through the host channel');
+  assert.ok(probe.logs.some((l) => l.includes('Delivered finished notification via direct mobile push; delivered=1; failed=0; agent=main-agent; request=turn:1')));
+  const call = probe.directCalls[0];
+  assert.equal(call.input.open.agentId, 'main-agent');
+  assert.equal(call.input.data.kind, 'finished');
+  assert.equal(call.input.key, notificationKey('finished', 'main-agent', 'turn:1'));
+  assert.ok(call.signal instanceof AbortSignal);
+});
+
+test('alwaysPushMobile=false never touches the direct channel', async () => {
+  const probe = directNotifierProbe({ directEnabled: false });
+  await probe.notifier.notify(directEvent);
+  assert.equal(probe.directCalls.length, 0);
+  assert.equal(probe.sent.length, 1);
+  assert.ok(probe.logs.some((l) => l.includes('Delivered finished notification; agent=main-agent')));
+});
+
+test('a retryable direct failure repeats once and a successful repeat still skips the official channel', async () => {
+  const probe = directNotifierProbe({ directResults: [
+    { status: 'fallback', reason: 'network-error', retryable: true },
+    { status: 'sent', deliveredCount: 1, failedCount: 0 },
+  ] });
+  await probe.notifier.notify(directEvent);
+  assert.equal(probe.directCalls.length, 2);
+  assert.equal(probe.sent.length, 0);
+  assert.ok(probe.logs.some((l) => l.includes('Direct mobile push failed (network-error); repeating once; agent=main-agent; request=turn:1')));
+  assert.ok(probe.logs.some((l) => l.includes('Delivered finished notification via direct mobile push')));
+});
+
+test('a retryable direct failure that fails again falls back to the official channel', async () => {
+  const probe = directNotifierProbe({ directResults: [
+    { status: 'fallback', reason: 'timeout', retryable: true },
+    { status: 'fallback', reason: 'timeout', retryable: true },
+  ] });
+  await probe.notifier.notify(directEvent);
+  assert.equal(probe.directCalls.length, 2);
+  assert.equal(probe.sent.length, 1);
+  assert.ok(probe.logs.some((l) => l.includes('Direct mobile push fallback (timeout); using host channel; kind=finished; agent=main-agent; request=turn:1')));
+  assert.ok(probe.logs.some((l) => l.includes('Delivered finished notification; agent=main-agent')));
+});
+
+test('a non-retryable direct fallback goes straight to the official channel without waiting', async () => {
+  const probe = directNotifierProbe({ directResults: [{ status: 'fallback', reason: 'no-token-file', retryable: false }], retryDelayMs: 5000 });
+  const startedAt = Date.now();
+  await probe.notifier.notify(directEvent);
+  assert.ok(Date.now() - startedAt < 1000, 'a non-retryable fallback must not burn the retry delay');
+  assert.equal(probe.directCalls.length, 1);
+  assert.equal(probe.sent.length, 1);
+  assert.ok(!probe.logs.some((l) => l.includes('repeating once')));
+  assert.ok(probe.logs.some((l) => l.includes('Direct mobile push fallback (no-token-file); using host channel')));
+});
+
+test('stop during the direct repeat pause sends nothing more', async () => {
+  const probe = directNotifierProbe({ directResults: [{ status: 'fallback', reason: 'network-error', retryable: true }], retryDelayMs: 50 });
+  const pending = probe.notifier.notify(directEvent);
+  // The first attempt returned a retryable fallback and the repeat is waiting for its pause.
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  probe.notifier.stop();
+  await pending;
+  assert.equal(probe.directCalls.length, 1);
+  assert.equal(probe.sent.length, 0);
+});
+
+test('stop aborts the in-flight direct request signal and delivers nothing', async () => {
+  const sent = [];
+  let capturedSignal = null;
+  const notifier = createNotifier({
+    send: async (input) => { sent.push(input); return { status: 'sent', notificationId: 'n-1' }; },
+    log: () => {},
+    retryDelayMs: 0,
+    directMobile: {
+      isEnabled: async () => true,
+      send: (input, signal) => new Promise((resolve) => {
+        capturedSignal = signal;
+        signal.addEventListener('abort', () => resolve({ status: 'fallback', reason: 'network-error', retryable: false }));
+      }),
+    },
+  });
+  const pending = notifier.notify(directEvent);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(capturedSignal instanceof AbortSignal);
+  assert.equal(capturedSignal.aborted, false);
+  notifier.stop();
+  await pending;
+  assert.equal(capturedSignal.aborted, true);
+  assert.equal(sent.length, 0);
+});
+
+test('after a direct fallback the official channel keeps its own one-repeat retry semantics', async () => {
+  let hostCalls = 0;
+  const logs = [];
+  const notifier = createNotifier({
+    send: async () => {
+      hostCalls += 1;
+      if (hostCalls === 1) throw new Error('channel reconnecting');
+      return { status: 'sent', notificationId: 'n-1' };
+    },
+    log: (message) => logs.push(message),
+    retryDelayMs: 0,
+    directMobile: {
+      isEnabled: async () => true,
+      send: async () => ({ status: 'fallback', reason: 'no-token-file', retryable: false }),
+    },
+  });
+  await notifier.notify(directEvent);
+  assert.equal(hostCalls, 2);
+  assert.ok(logs.some((l) => l.includes('Direct mobile push fallback (no-token-file); using host channel')));
+  assert.ok(logs.some((l) => l.includes('Delivery failed; repeating once; agent=main-agent')));
+  assert.ok(logs.some((l) => l.includes('Delivered finished notification; agent=main-agent')));
+});
+
+test('alwaysPushMobile defaults to true; v3 schema completes old stores and migration stays compatible', () => {
+  assert.equal(DEFAULT_PREFERENCES.alwaysPushMobile, true);
+  // A stored v3 config without the additive key is completed to true by the schema default.
+  const legacyV3 = notificationPreferences.schema.parse({ enabled: true, completed: true, failed: true, stalled: true, stallMinutes: 20 });
+  assert.equal(legacyV3.alwaysPushMobile, true);
+  assert.equal(notificationPreferences.schema.parse({}).alwaysPushMobile, true);
+  assert.equal(notificationPreferences.schema.parse({ alwaysPushMobile: false }).alwaysPushMobile, false);
+  // v1/v2 migration keeps the supported keys (now including alwaysPushMobile) and drops the rest.
+  const migrated = migrateNotifications({ enabled: true, questions: false, approvals: true, completed: true, failed: false, stalled: true, stallMinutes: 30, alwaysPushMobile: false, recovered: true });
+  assert.deepEqual(migrated, { enabled: true, completed: true, failed: false, stalled: true, stallMinutes: 30, alwaysPushMobile: false });
+  // The historical v1/v2 fixture without the new key migrates exactly as before (zero breakage).
+  assert.deepEqual(
+    migrateNotifications({ enabled: true, questions: false, completed: true, failed: false, stalled: true, stallMinutes: 30 }),
+    { enabled: true, completed: true, failed: false, stalled: true, stallMinutes: 30 },
+  );
 });

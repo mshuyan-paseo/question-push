@@ -34,11 +34,21 @@ export function NotificationSettings({ theme }: PluginSurfaceProps) {
   const minutes = [...new Set([5, 10, 20, 30, 60, 120, values.stallMinutes])].sort((a, b) => a - b);
   return (
     <View style={{ gap: 24, paddingBottom: 24 }}>
-      <Text style={{ color: muted }}>设置只对主会话生效，不推送任何子 Agent；主会话等待跨主机或本地子任务期间不提前发送结束或无进展提醒。通知通过 Paseo 官方通知通道发送，在桌面和手机间共享，保存后直接生效。</Text>
+      <Text style={{ color: muted }}>设置只对主会话生效，不推送任何子 Agent；主会话等待跨主机或本地子任务期间不提前发送结束或无进展提醒。默认开启「始终推送到手机」：忽略桌面端在线或聚焦状态，直推原生 Paseo 手机通知，成功时桌面端不重复弹窗；关闭或直推失败时自动回退 Paseo 官方通知通道，在桌面和手机间共享。保存后直接生效。</Text>
       <SettingsCard>
         <SettingsSwitch testID="notification-enabled" label="推送通知" hint="暂停本插件的全部推送，保留下面的分类选择" value={values.enabled} onValueChange={value => toggle('enabled', value)} disabled={settings.saving} />
       </SettingsCard>
       {settings.saveError && <Text accessibilityRole="alert" style={{ color }}>设置未保存，请重新读取后再试。</Text>}
+      <SettingsSection title="推送方式"><SettingsCard>
+        <SettingsSwitch
+          testID="notification-alwaysPushMobile"
+          label="始终推送到手机"
+          hint="忽略桌面端在线或聚焦状态，直接推送原生 Paseo 手机通知；开启时桌面端不重复弹窗，失败自动回退官方通道"
+          value={values.alwaysPushMobile}
+          onValueChange={value => toggle('alwaysPushMobile', value)}
+          disabled={disabled}
+        />
+      </SettingsCard></SettingsSection>
       <SettingsSection title="会话"><SettingsCard>{rows(summary)}</SettingsCard></SettingsSection>
       <SettingsSection title="长时间运行"><SettingsCard>
         <SettingsSwitch testID="notification-stalled" label="无进展提醒" hint="运行中没有新输出时提醒；等待你回答期间暂停计时" value={values.stalled} onValueChange={value => toggle('stalled', value)} disabled={disabled} />
@@ -51,7 +61,7 @@ export function NotificationSettings({ theme }: PluginSurfaceProps) {
       {/* U2: the reset action is a full settings row; it lives in its own card body, keeping the
           original hint, reset semantics and saving-disabled guard. */}
       <SettingsCard>
-        <SettingsAction label="恢复默认设置" hint="启用支持的通知类型，无进展时间恢复为20分钟" actionLabel="恢复默认" onPress={() => { void settings.reset(); }} disabled={settings.saving} />
+        <SettingsAction label="恢复默认设置" hint="启用支持的通知类型，始终推送到手机恢复开启，无进展时间恢复为20分钟" actionLabel="恢复默认" onPress={() => { void settings.reset(); }} disabled={settings.saving} />
       </SettingsCard>
     </View>
   );

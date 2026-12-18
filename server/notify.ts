@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { PluginNotificationSendInput, PluginNotificationSendResult } from '@getpaseo/plugin/server';
 import { notificationBody, plainPreview, type NotificationRequest } from './content.ts';
 import { isSupportedNotificationKind } from '../shared/preferences.ts';
+import type { DirectMobilePushResult } from './mobile-push.ts';
 
 export type NotifyAgent = {
   id: string; workspaceId: string | null; title: string | null;
@@ -64,10 +65,17 @@ export function createNotifier(options: {
   log: (message: string) => void;
   isEnabled?: (event: NotifyEvent) => Promise<boolean>;
   retryDelayMs?: number;
+  /** v2.3.0 optional direct-to-phone channel; absent keeps the original contract 100%. */
+  directMobile?: {
+    isEnabled: (event: NotifyEvent) => Promise<boolean>;
+    send: (input: PluginNotificationSendInput, signal?: AbortSignal) => Promise<DirectMobilePushResult>;
+  };
 }) {
   const handled = new Set<string>();
   const inFlight = new Set<string>();
   const skipped = new Set<string>();
+  // In-flight direct-push requests, aborted at once by stop().
+  const directControllers = new Set<AbortController>();
   let stopped = false;
   const remember = (key: string) => {
     handled.add(key);
@@ -107,6 +115,42 @@ export function createNotifier(options: {
           open: { type: 'agent', agentId: event.agent.id },
           data: { kind },
         };
+        // v2.3.0 direct mobile push: when enabled, deliver the native plugin payload straight to
+        // the phone (the module read-only reads the host token files). A successful direct
+        // delivery is final — the official channel is skipped so the phone never gets a
+        // duplicate. A retryable transport failure repeats once; any final fallback continues
+        // into the official channel below with its full original retry/logging/dedup semantics.
+        if (options.directMobile && !stopped && await options.directMobile.isEnabled(event)) {
+          if (stopped) return;
+          const controller = new AbortController();
+          directControllers.add(controller);
+          let res: DirectMobilePushResult;
+          try {
+            res = await options.directMobile.send(input, controller.signal);
+          } finally {
+            directControllers.delete(controller);
+          }
+          if (res.status === 'fallback' && res.retryable && !stopped) {
+            options.log(`Direct mobile push failed (${res.reason}); repeating once; agent=${event.agent.id}; request=${event.request.id}`);
+            await new Promise<void>((resolve) => setTimeout(resolve, options.retryDelayMs ?? SEND_RETRY_DELAY_MS));
+            if (!stopped) {
+              const retryController = new AbortController();
+              directControllers.add(retryController);
+              try {
+                res = await options.directMobile.send(input, retryController.signal);
+              } finally {
+                directControllers.delete(retryController);
+              }
+            }
+          }
+          if (stopped) return;
+          if (res.status === 'sent') {
+            remember(dedupKey);
+            options.log(`Delivered ${kind} notification via direct mobile push; delivered=${res.deliveredCount}; failed=${res.failedCount}; agent=${event.agent.id}; request=${event.request.id}`);
+            return;
+          }
+          options.log(`Direct mobile push fallback (${res.reason}); using host channel; kind=${kind}; agent=${event.agent.id}; request=${event.request.id}`);
+        }
         // A send that throws is given one quiet repeat, since the channel may be reconnecting. A result
         // such as deduplicated or rate_limited is the host's final answer and is never retried, and a
         // repeat that fails again ends the event, so no event can bombard the phone.
@@ -135,6 +179,10 @@ export function createNotifier(options: {
         inFlight.delete(dedupKey);
       }
     },
-    stop() { stopped = true; },
+    stop() {
+      stopped = true;
+      for (const controller of directControllers) controller.abort();
+      directControllers.clear();
+    },
   };
 }

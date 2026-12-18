@@ -1,6 +1,7 @@
 import type { PluginServerContext, PluginHookAgent, PluginHookContext } from '@getpaseo/plugin/server';
 import { randomUUID } from 'node:crypto';
 import { createNotifier, errorFingerprint, isMainAgent, type NotifyAgent } from './server/notify.ts';
+import { createDirectMobilePush } from './server/mobile-push.ts';
 import { hasPendingDelegations, type PendingDelegations } from './server/delegations.ts';
 import { collectAllAgentPages } from './server/agents.ts';
 import { pruneMissingAgentState } from './server/state-prune.ts';
@@ -12,10 +13,12 @@ import { notificationAllowed } from './shared/preferences.ts';
 
 export default function contribute(server: PluginServerContext) {
   // Delegation suppression reads the official agent snapshot (`waitingOn`) and the public agent
-  // list (one targeted labels+statuses query); no daemon-private files are read. Deferred
+  // list (one targeted labels+statuses query); no delegation-private files are read. Deferred
   // completions are delivered event-driven by the official agents.list({ subscribe: {} })
-  // directory subscription, with the 30s tick kept as the watchdog/fallback. Push delivery goes
-  // through server.notifications; no push tokens or server id are read.
+  // directory subscription, with the 30s tick kept as the watchdog/fallback. With "always push
+  // to mobile" enabled (default), the direct-push module read-only reads $PASEO_HOME/push-tokens.json
+  // and $PASEO_HOME/server-id and sends the native Expo plugin payload itself; on any failure it
+  // automatically falls back to the official server.notifications.send channel.
   const preferences = server.registerSettings(notificationPreferences);
   const log = (message: string) => console.log(`[question-push] ${message}`);
   // One suppression log shape for both call sites: the host count when it decided, otherwise the
@@ -23,12 +26,20 @@ export default function contribute(server: PluginServerContext) {
   const delegationDetail = (delegations: PendingDelegations): string => delegations.source === 'waiting-on'
     ? `waitingOn=${delegations.waitingOn}`
     : `children=${delegations.childIds.map((id) => id.slice(0, 8)).join(',')}`;
+  const directMobilePush = createDirectMobilePush({ log });
   const notifier = createNotifier({
     send: (input) => server.notifications.send(input),
     log,
     isEnabled: async (event) => {
       const state = await preferences.read();
       return state.status === 'ready' && notificationAllowed(state.values, event.request);
+    },
+    directMobile: {
+      isEnabled: async () => {
+        const state = await preferences.read();
+        return state.status === 'ready' && state.values.alwaysPushMobile === true;
+      },
+      send: (input, signal) => directMobilePush.send(input, signal),
     },
   });
   const tracker = new ActivityTracker(20 * 60 * 1000);
